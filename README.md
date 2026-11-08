@@ -19,6 +19,7 @@ The `play` extra adds `sounddevice`, which the command line player needs. The en
 .venv/bin/python -m wind_organ                      # keyboard UI
 .venv/bin/python -m wind_organ --organ              # start with the organ on
 .venv/bin/python -m wind_organ --hold 38            # organ holds one note (MIDI 38 = D2)
+.venv/bin/python -m wind_organ --touchpad           # keyboard UI, and the touchpad plays the wind
 .venv/bin/python -m wind_organ --no-tui             # plays by itself, Ctrl+C to stop
 .venv/bin/python -m wind_organ --render out.wav --seconds 30 --seed 1
 .venv/bin/python -m wind_organ --preset preset.json # load knob values from a JSON file
@@ -49,6 +50,36 @@ In the keyboard UI:
 | `v` | Edge whistles: 0, 1, 2, 3, 4 |
 | `w` | Save the knobs to the `--preset` file |
 | `q` | Quit |
+
+## Play with the touchpad
+
+`--touchpad` plays the wind with the laptop touchpad, in the keyboard UI. It works on Linux, also on Wayland, because it reads the device itself. It finds the touchpad by what the device can do, so the event number does not matter.
+
+Install the `touchpad` extra (it builds with a C compiler and the kernel headers). Then add your user to the input group, and log out and in:
+
+```bash
+uv pip install --python .venv/bin/python -e '.[play,touchpad]'
+sudo usermod -aG input $USER
+```
+
+In the input group, all your programs can read all input devices, also the keyboard. If you do not want this all the time, remove your user from the group after you play (`sudo gpasswd -d $USER input`).
+
+```bash
+.venv/bin/python -m wind_organ --touchpad
+.venv/bin/python -m wind_organ --preset presets/cave.json --touchpad
+.venv/bin/python -m wind_organ --preset presets/ruin.json --touchpad --floor 0.3
+```
+
+- Up and down move the pitch and the level together. The bottom of the pad is a muffled wind, the top is high and a storm. Most of the brightness comes in the top quarter of the pad.
+- Left and right do nothing for now.
+- A lifted finger: the wind falls to the floor in 1 s (`FALL_S` in [`wind_organ/touchpad.py`](wind_organ/touchpad.py)). The bottom of the pad is at the floor too.
+- The floor is `--floor`, or 0.4 if you do not give it. `--floor` and `--chords` also start the autoplay, like without the touchpad: it plays until the first touch.
+- A touch takes over from the autoplay, like the arrows. The other keys still work. Space starts the autoplay again, until the next touch.
+- The arrows also work when no finger is on the pad, until the next touch.
+
+While you play, the touchpad only plays the wind: the cursor does not move and a tap does not click (the program "grabs" the device). The cursor works again when you quit, also after a crash, because the kernel ends the grab when the program stops.
+
+If the program cannot read the device, it stops with an error that says what to do. It does not play without the touchpad. The same is true if it loses the device during play. `--touchpad` does not work with `--no-tui` or `--render`.
 
 ## Chords, like "For organ and brass"
 
@@ -230,7 +261,7 @@ All knobs, with their defaults and a short comment, are in [`wind_organ/params.p
 .venv/bin/python tools/regress.py --wav out/   # also write the new renders, to listen
 ```
 
-The self-tests of the DSP parts run with `.venv/bin/python -m wind_organ.tube` and `.venv/bin/python -m wind_organ.convolver`.
+The self-tests of the DSP parts run with `.venv/bin/python -m wind_organ.tube` and `.venv/bin/python -m wind_organ.convolver`. `.venv/bin/python -m wind_organ.touchpad` tests the touchpad mapping and its thread on a fake device: it needs no touchpad and no evdev.
 
 ## License
 
