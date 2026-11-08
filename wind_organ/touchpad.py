@@ -8,6 +8,7 @@ only imported when we look for the real device:
 import glob
 import select
 import threading
+import time
 
 EDGE_MARGIN = 0.05  # part of the pad, at each edge, that counts as the edge itself
 
@@ -20,6 +21,8 @@ BTN_TOOL_PEN, BTN_TOOL_FINGER, BTN_TOUCH = 0x140, 0x145, 0x14a
 INPUT_PROP_DIRECT = 1
 
 POLL_S = 0.05  # the thread looks at its stop flag this often
+FALL_S = 1.0   # a lifted finger: time for the wind to fall to the floor
+FALL_TICK_S = 0.01  # one write per audio block, or so: small steps, no roughness
 
 
 def normalize_axis(value: float, lo: float, hi: float, invert: bool = False) -> float:
@@ -45,6 +48,14 @@ def pad_to_controls(x: float, y: float, touching: bool, floor: float) -> tuple[f
     if not touching:
         return 0.0, floor
     return y, floor + (1.0 - floor) * y
+
+
+def fall_step(current: float, target: float, dt: float, remaining: float) -> float:
+    """One step of a straight glide that reaches target in `remaining` seconds. The
+    Smoother alone falls in 12 ms: after a lift that's a cut, not a wind that falls."""
+    if dt >= remaining:
+        return target
+    return current + (target - current) * dt / remaining
 
 
 def is_touchpad(capabilities: dict, props: list) -> bool:
@@ -148,8 +159,9 @@ def find_touchpad(paths: list[str] | None = None, open_device=None):
 class Touchpad:
     """Reads the device in its own thread and writes the player's pitch and level.
 
-    Like the arrows, a finger takes over from autoplay. With no finger, it writes
-    nothing, so the keys work like before and the next touch takes over.
+    Like the arrows, a finger takes over from autoplay. A lift starts a fall to the
+    floor. After the fall, with no finger, it writes nothing, so the keys work like
+    before and the next touch takes over.
 
     It grabs the device while it runs: the cursor stays still, and a tap can't click
     on another window and take the keyboard focus from the UI. stop() gives it back.
@@ -166,6 +178,8 @@ class Touchpad:
         ax, ay = dev.absinfo(ABS_X), dev.absinfo(ABS_Y)
         self.state = PadState((ax.min, ax.max), (ay.min, ay.max), ax.value, ay.value)
         self._down = False  # the player has a finger's values
+        self._fall_left = 0.0  # seconds, 0 = no fall
+        self._fall_time = 0.0  # time of the last step
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="touchpad", daemon=True)
 
@@ -202,9 +216,11 @@ class Touchpad:
         # be a touchpad that stops in silence.
         try:
             while not self._stop.is_set():
-                ready, _, _ = select.select([self.dev.fd], [], [], POLL_S)
+                timeout = FALL_TICK_S if self._fall_left > 0.0 else POLL_S
+                ready, _, _ = select.select([self.dev.fd], [], [], timeout)
                 if ready:
                     self._read()
+                self._fall()
         except Exception as e:
             self.error = f"lost the touchpad {self.name}: {e}"
 
@@ -227,14 +243,32 @@ class Touchpad:
 
     def _apply(self) -> None:
         s = self.state
-        if not s.touching and not self._down:
-            return
-        pitch, level = pad_to_controls(s.x, s.y, s.touching, self.floor)
-        with self.player.lock:
-            self.player.pitch, self.player.level = pitch, level
-            if s.touching:
+        if s.touching:
+            pitch, level = pad_to_controls(s.x, s.y, True, self.floor)
+            with self.player.lock:
+                self.player.pitch, self.player.level = pitch, level
                 self.player.autoplay = False
-        self._down = s.touching
+            self._down = True
+            self._fall_left = 0.0
+        elif self._down:
+            self._down = False
+            self._fall_left = FALL_S
+            self._fall_time = time.monotonic()
+
+    def _fall(self) -> None:
+        if self._fall_left <= 0.0:
+            return
+        now = time.monotonic()
+        dt, self._fall_time = now - self._fall_time, now
+        pitch, level = pad_to_controls(0.0, 0.0, False, self.floor)
+        p = self.player
+        with p.lock:
+            if p.autoplay:  # space: autoplay owns the controls now
+                self._fall_left = 0.0
+                return
+            p.pitch = fall_step(p.pitch, pitch, dt, self._fall_left)
+            p.level = fall_step(p.level, level, dt, self._fall_left)
+        self._fall_left = max(0.0, self._fall_left - dt)
 
 
 if __name__ == "__main__":
@@ -372,7 +406,30 @@ if __name__ == "__main__":
     dev.push(*touch_at(0))
     wait_for(lambda: player.level == 1.0)
     dev.push(*LIFT)
+    lift_at = time.monotonic()
+    fall_mid = wait_for(lambda: player.level < 0.7) and player.level > 0.4 and player.pitch > 0.0
     lift_floor_ok = wait_for(lambda: player.level == 0.4) and player.pitch == 0.0
+    fall_took = time.monotonic() - lift_at
+    # A finger comes back during a fall: the fall stops.
+    dev.push(*touch_at(0))
+    wait_for(lambda: player.level == 1.0)
+    dev.push(*LIFT)
+    wait_for(lambda: player.level < 0.9)
+    dev.push(*touch_at(0))
+    touch_back_ok = wait_for(lambda: player.level == 1.0)
+    time.sleep(0.05)
+    touch_back_ok = touch_back_ok and player.level == 1.0
+    # Space during a fall: the fall stops, autoplay owns the controls.
+    dev.push(*LIFT)
+    wait_for(lambda: player.level < 0.9)
+    with player.lock:
+        player.autoplay = True
+    time.sleep(0.03)
+    held = player.level
+    time.sleep(0.1)
+    space_fall_ok = player.level == held and held > 0.4
+    with player.lock:
+        player.autoplay = False
     with player.lock:  # an arrow, with no finger
         player.level, player.autoplay = 0.8, False
     dev.push(SYN)
@@ -465,7 +522,13 @@ if __name__ == "__main__":
         "thread: a frame with no finger writes nothing": no_finger_ok,
         "thread: a touch takes over from autoplay, top is full": takeover_ok,
         "thread: bottom is the floor": bottom_ok,
+        "fall: reaches the target": fall_step(1.0, 0.4, 0.2, 0.1) == 0.4,
+        "fall: half way": close(fall_step(1.0, 0.4, 0.5, 1.0), 0.7),
+        "thread: a lift is a fall, not a cut": fall_mid,
         "thread: a lift goes to the floor": lift_floor_ok,
+        f"thread: the fall takes about FALL_S ({fall_took:.2f} s)": 0.8 * FALL_S < fall_took < 1.3 * FALL_S,
+        "thread: a touch during a fall stops the fall": touch_back_ok,
+        "thread: space during a fall stops the fall": space_fall_ok,
         "thread: after a lift the arrows are not overwritten": arrow_ok,
         "thread: after a lift space can start autoplay": space_ok,
         "thread: lost events with a lift in them": dropped_ok,
