@@ -1,6 +1,7 @@
 """Play the wind + organ from the keyboard, let it play by itself, or render a WAV.
 
     python -m wind_organ                       # TUI: arrows play, space = autoplay
+    python -m wind_organ --touchpad            # TUI, and the touchpad plays the wind
     python -m wind_organ --no-tui              # autoplay only, Ctrl+C to stop
     python -m wind_organ --render out.wav --seconds 30
     python -m wind_organ --preset preset.json --organ
@@ -24,6 +25,7 @@ from .params import Params
 
 BLOCK = 512        # ~10.7 ms per audio callback
 LEVEL_CURVE = 3.0  # level^curve: soft levels get most of the key/gesture travel
+TOUCHPAD_FLOOR = 0.4  # --touchpad: bottom of the pad and lifted finger, if no --floor
 
 
 class Player:
@@ -90,7 +92,7 @@ def render_wav(player: Player, path: str, seconds: float) -> None:
     print(f"wrote {path}: {n * BLOCK / SR:.1f} s, peak {np.abs(out).max():.2f}")
 
 
-def tui(stdscr, player: Player, preset_path: str | None) -> None:
+def tui(stdscr, player: Player, preset_path: str | None, touchpad=None) -> None:
     import curses
 
     curses.curs_set(0)
@@ -123,6 +125,8 @@ def tui(stdscr, player: Player, preset_path: str | None) -> None:
                 f"   wind chord {p.wind_chord:.2f} (n/N)",
                 f"organic {p.organ_organic:.1f} (x/X: clean .. wind)"
                 f"   cavity {p.organ_cavity:.1f} (k/K: pipe .. crack)   whistles {p.whistles} (v)",
+                *([f"[{'x' if touchpad.touching else ' '}] finger on {touchpad.name}"
+                   "   (bottom muffled, top storm)"] if touchpad else []),
                 "",
                 "left/right pitch   up/down level   [ ] held note"
                 + ("   w save preset" if preset_path else "") + "   q quit",
@@ -134,6 +138,8 @@ def tui(stdscr, player: Player, preset_path: str | None) -> None:
             stdscr.addnstr(y, 0, line, w - 1)
         stdscr.refresh()
 
+        if touchpad and touchpad.error:
+            return  # main prints it, after curses gives the terminal back
         key = stdscr.getch()
         if key in (ord("q"), 27):
             return
@@ -235,6 +241,11 @@ def main(argv=None) -> None:
     ap.add_argument("--ir", metavar="WAV",
                     help="reverb in a real space: an impulse response (a WAV path, or a "
                          "file name of wind_organ/irs/). 'none' = the built room")
+    ap.add_argument("--touchpad", action="store_true",
+                    help="keyboard UI: the touchpad plays the wind, from a muffled wind at the "
+                         "bottom to a storm at the top (needs the touchpad extra and the input "
+                         "group). A finger takes over from autoplay, like the arrows. Lifted, the "
+                         f"wind falls to --floor ({TOUCHPAD_FLOOR} if not given)")
     ap.add_argument("--no-tui", action="store_true", help="no keyboard UI, autoplay only")
     ap.add_argument("--render", metavar="WAV", help="render offline to a WAV file (autoplay)")
     ap.add_argument("--seconds", type=float, default=30.0, help="length for --render")
@@ -243,6 +254,8 @@ def main(argv=None) -> None:
     ap.add_argument("--list", action="store_true", help="list audio devices and exit")
     args = ap.parse_args(argv)
 
+    if args.touchpad and (args.no_tui or args.render):
+        ap.error("--touchpad needs the keyboard UI, not --no-tui or --render")
     if args.list:
         import sounddevice as sd
         print(sd.query_devices())
@@ -298,6 +311,22 @@ def main(argv=None) -> None:
                 pass
 
         run_stream(player, device, wait)
+    elif args.touchpad:
+        import curses
+
+        from .touchpad import Touchpad, TouchpadError, find_touchpad
+        # Before the audio and curses, so an error prints on a clean terminal.
+        try:
+            pad = Touchpad(find_touchpad(), player, args.floor or TOUCHPAD_FLOOR)
+            pad.start()
+        except TouchpadError as e:
+            sys.exit(f"wind-organ: {e}")
+        try:
+            run_stream(player, device, lambda: curses.wrapper(tui, player, args.preset, pad))
+        finally:
+            pad.stop()  # the cursor works again
+        if pad.error:
+            sys.exit(f"wind-organ: {pad.error}")
     else:
         import curses
         run_stream(player, device, lambda: curses.wrapper(tui, player, args.preset))
