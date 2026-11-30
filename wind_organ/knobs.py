@@ -167,7 +167,8 @@ class Knob:
         t = pos / steps
         if self.log:
             v = self.lo * (self.hi / self.lo) ** t
-            return float(f"{v:.3g}")  # 3 significant digits
+            v = round(float(f"{v:.3g}"), self.decimals)  # 3 significant digits at most
+            return min(self.hi, max(self.lo, v))
         v = self.lo + t * (self.hi - self.lo)
         v = round(round(v / self.step) * self.step, self.decimals)
         return min(self.hi, max(self.lo, v))
