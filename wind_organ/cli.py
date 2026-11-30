@@ -2,6 +2,7 @@
 
     python -m wind_organ                       # TUI: arrows play, space = autoplay
     python -m wind_organ --touchpad            # TUI, and the touchpad plays the wind
+    python -m wind_organ --gui                 # a window with a slider for each knob
     python -m wind_organ --no-tui              # autoplay only, Ctrl+C to stop
     python -m wind_organ --render out.wav --seconds 30
     python -m wind_organ --preset preset.json --organ
@@ -246,6 +247,9 @@ def main(argv=None) -> None:
                          "bottom to a storm at the top (needs the touchpad extra and the input "
                          "group). A finger takes over from autoplay, like the arrows. Lifted, the "
                          f"wind falls to --floor ({TOUCHPAD_FLOOR} if not given)")
+    ap.add_argument("--gui", action="store_true",
+                    help="a window with a slider for each knob, a pad to play, A/B compare, "
+                         "a spectrum and a record button (needs the gui extra: PySide6)")
     ap.add_argument("--no-tui", action="store_true", help="no keyboard UI, autoplay only")
     ap.add_argument("--render", metavar="WAV", help="render offline to a WAV file (autoplay)")
     ap.add_argument("--seconds", type=float, default=30.0, help="length for --render")
@@ -254,8 +258,10 @@ def main(argv=None) -> None:
     ap.add_argument("--list", action="store_true", help="list audio devices and exit")
     args = ap.parse_args(argv)
 
-    if args.touchpad and (args.no_tui or args.render):
-        ap.error("--touchpad needs the keyboard UI, not --no-tui or --render")
+    if args.touchpad and (args.no_tui or args.render or args.gui):
+        ap.error("--touchpad needs the keyboard UI, not --no-tui, --render or --gui")
+    if args.gui and (args.no_tui or args.render):
+        ap.error("--gui does not work with --no-tui or --render")
     if args.list:
         import sounddevice as sd
         print(sd.query_devices())
@@ -300,7 +306,14 @@ def main(argv=None) -> None:
         return
 
     device = int(args.device) if args.device and args.device.isdigit() else args.device
-    if args.no_tui:
+    if args.gui:
+        try:
+            from .gui import run as run_gui
+        except ImportError as e:
+            sys.exit(f"wind-organ: --gui needs PySide6 ({e}). Install the gui extra:\n"
+                     "  uv pip install --python .venv/bin/python -e '.[play,gui]'")
+        run_gui(player, device, args.preset)
+    elif args.no_tui:
         stop = threading.Event()
 
         def wait():

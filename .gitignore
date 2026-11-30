@@ -6,6 +6,7 @@ __pycache__/
 .claude/
 !wind_organ/irs/*.wav
 *.opus
+recordings/
 
 # wtx: per-worktree files, local to one checkout
 .env.worktree

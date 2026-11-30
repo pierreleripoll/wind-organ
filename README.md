@@ -51,6 +51,37 @@ In the keyboard UI:
 | `w` | Save the knobs to the `--preset` file |
 | `q` | Quit |
 
+## Play in a window
+
+`--gui` opens a window with a slider for each knob. The sound changes while you move them, so you can tune a preset by ear. Install the `gui` extra first (PySide6, about 100 MB):
+
+```bash
+uv pip install --python .venv/bin/python -e '.[play,gui]'
+.venv/bin/python -m wind_organ --gui
+.venv/bin/python -m wind_organ --gui --preset presets/cave.json --floor 0.4
+.venv/bin/python -m wind_organ --gui --preset presets/ruin.json --chords piece --floor 0.4
+```
+
+The other options (`--chords`, `--floor`, `--cue`, `--ir`, `--device`) work as in the keyboard UI. The window runs on Wayland and on X11.
+
+- The tabs hold all the knobs of [`wind_organ/params.py`](wind_organ/params.py). Hover a name to read its comment, its range and its default.
+- A bold name differs from the preset. Click the arrow at the end of the row, or double-click the slider, to go back to the preset value. Right-click the name to go back to the default.
+- A click on a number box lets you type a value. Press Enter to apply it. The mouse wheel changes a slider or a box only after you click it, so the wheel scrolls the tab.
+- The pad plays the wind with the mouse: left and right move the pitch, up and down the level. The wind stays where you let go. A drag stops the autoplay, like the arrow keys.
+- "Drone" fades the organ in and out (the `d` key). The chord list starts the chords of the piece, in order or as a random walk.
+- "Solo" plays only the layers that you tick.
+- "A" and "B" are two slots. Each slot has its own knobs and its own preset. Change B, then click A and B in turn to compare. "Copy A → B" starts B from A again. You can also load two presets, one in each slot.
+- "Save" writes the preset file. It writes the knobs that differ from the defaults, and keeps the keys that the file already had. So a `preset.json` of the theremin keeps its mic and MIDI settings.
+- "Record" writes what you hear to `recordings/` (in the folder where you started it): a WAV, and a JSON with the knobs at the end of the recording. You can open that JSON as a preset.
+- The spectrum shows the output. Hover it to read a frequency and its note, for example to tune a pipe or a band.
+- The status bar shows the DSP load (the share of the audio time that the engine uses) and the dropouts.
+
+If a knob value makes the engine fail, the window plays silence for 1 s, then starts a fresh engine and shows the error. "Reset engine" does the same by hand.
+
+The window asks for a bigger audio buffer ("high" latency, about 35 ms instead of 9 ms on this laptop), so a busy window does not cause a dropout. So the knobs and the pad reach the sound a bit later than in the keyboard UI.
+
+To add a knob to the window, add it to `RANGES` and `LAYOUT` in [`wind_organ/knobs.py`](wind_organ/knobs.py). Its help comes from its comment in `params.py`.
+
 ## Play with the touchpad
 
 `--touchpad` plays the wind with the laptop touchpad, in the keyboard UI. It works on Linux, also on Wayland, because it reads the device itself. It finds the touchpad by what the device can do, so the event number does not matter.
@@ -262,6 +293,12 @@ All knobs, with their defaults and a short comment, are in [`wind_organ/params.p
 ```
 
 The self-tests of the DSP parts run with `.venv/bin/python -m wind_organ.tube` and `.venv/bin/python -m wind_organ.convolver`. `.venv/bin/python -m wind_organ.touchpad` tests the touchpad mapping and its thread on a fake device: it needs no touchpad and no evdev.
+
+`.venv/bin/python -m wind_organ.knobs` makes sure that each knob of `Params` has a range and a place in the window, and that the presets fit in the ranges. The window has its own test, with no screen and no sound card. It writes a screenshot of each tab:
+
+```bash
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m wind_organ.gui shots/
+```
 
 ## License
 
