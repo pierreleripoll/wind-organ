@@ -58,7 +58,7 @@ allowed_domains = ["pypi.org", "files.pythonhosted.org"]
 
 # Run by `wtx land --local`.
 [checks]
-test = [".venv/bin/python -m wind_organ.tube", ".venv/bin/python -m wind_organ.convolver"]
+test = [".venv/bin/python -m wind_organ.tube", ".venv/bin/python -m wind_organ.convolver", ".venv/bin/python -m wind_organ.knobs"]
 
 [[repos]]
 name = "theremin"
