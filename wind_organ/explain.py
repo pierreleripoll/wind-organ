@@ -16,7 +16,7 @@ from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
 import numpy as np
-from scipy.signal import butter, sosfilt
+from scipy.signal import butter, lfilter, sosfilt
 
 from . import engine as E
 from .chords import parse_chord
@@ -239,17 +239,46 @@ def saturation(p: Params, lv: Live) -> Figure:
 
 # --- Gusts ---
 
+def _lfo(alpha: float, depth: float, noise: np.ndarray) -> np.ndarray:
+    """engine._lfo_step for a whole run of blocks at once: the one-pole on the
+    noise, then the tanh. The self-test checks it against the engine, block per block."""
+    state = lfilter([alpha], [1.0, alpha - 1.0], noise)
+    return 1.0 + depth * np.tanh(state * math.sqrt((2.0 - alpha) / alpha) * 0.7)
+
+
+def _gust_blocks(n: int, depth: float, tau: float, layers: int, sweep: float) -> tuple:
+    """engine._gust then engine._gust_sweep, for n blocks of a fresh engine, with
+    numpy: 50 times faster than the loop. It matters: the window computes it
+    while a knob moves, and Python code in the window makes the audio thread wait.
+    Returns (gust, left/right) of shapes (n,) and (n, 2)."""
+    synth = E.WindOrgan(E.SR, seed=SEED)
+    sr, dt = synth.sr, BLOCK / synth.sr
+    extra = min(int(layers) - 1, len(synth.gust_extra_states))
+    # The same draws as the engine: per block, the main layer, then each faster layer.
+    noise = synth.rng.standard_normal(n * (1 + max(0, extra))).reshape(n, -1)
+    g = _lfo(1.0 - math.exp(-dt / max(tau, 0.05)), depth, noise[:, 0])
+    for li in range(extra):
+        scale = 2.0 ** (li + 1)
+        g = g + _lfo(1.0 - math.exp(-dt / max(tau / scale, 0.02)), depth / scale, noise[:, li + 1]) - 1.0
+    g = 1.0 + np.clip(g - 1.0, -0.95, 0.95)
+    if sweep <= 0.0:
+        return g, np.stack([g, g], axis=1)
+    direction = _lfo(1.0 - math.exp(-dt / E.GUST_SWEEP_DIR_TAU), 1.0,
+                     synth.wind_rng.standard_normal(n)) - 1.0
+    delay = min(E.GUST_SWEEP_MAX_S, sweep) * np.abs(direction) * sr / BLOCK   # blocks
+    k = delay.astype(np.int64)
+    i = np.arange(n)
+    a, b = g[np.maximum(i - k, 0)], g[np.maximum(i - k - 1, 0)]   # before the start: the first gust
+    late = a + (b - a) * (delay - k)
+    front = direction >= 0.0
+    return g, np.stack([np.where(front, g, late), np.where(front, late, g)], axis=1)
+
+
 @lru_cache(maxsize=32)
 def _gust_trace(depth: float, tau: float, layers: int, sweep: float, bright: float,
                 eolian: float, seconds: float) -> tuple:
-    synth = E.WindOrgan(E.SR, seed=SEED)
-    p = Params(gust_sweep_s=sweep)
     n = int(seconds * E.SR / BLOCK)
-    g = np.empty(n)
-    lr = np.empty((n, 2))
-    for i in range(n):
-        g[i] = synth._gust(BLOCK, depth, tau, layers)
-        lr[i] = synth._gust_sweep(BLOCK, g[i], p) if sweep > 0.0 else g[i]
+    g, lr = _gust_blocks(n, depth, tau, layers, sweep)
     t = np.arange(n) * BLOCK / E.SR
     up = np.maximum(0.05, g) ** bright
     return t, lr, up ** E.GUST_BRIGHT_HIGH, 1.0 + eolian * (g - 1.0)
@@ -652,6 +681,16 @@ def _self_test() -> None:
 
     groups = [g for gs in LAYOUT.values() for g in gs]
     assert sorted(groups) == sorted(CHARTS), "one entry of CHARTS per group of LAYOUT"
+    # The fast gust trace gives what the engine gives, block per block.
+    for layers, sweep in ((1, 0.0), (3, 0.0), (4, 0.6), (2, 2.5)):
+        synth = E.WindOrgan(E.SR, seed=SEED)
+        p = Params(gust_sweep_s=sweep)
+        loop = []
+        for _ in range(600):
+            g = synth._gust(BLOCK, 0.45, 1.3, layers)
+            loop.append(synth._gust_sweep(BLOCK, g, p) if sweep > 0.0 else np.array([g, g]))
+        fast = _gust_blocks(600, 0.45, 1.3, layers, sweep)[1]
+        assert np.allclose(fast, np.array(loop), rtol=0.0, atol=1e-9), (layers, sweep)
     root = Path(__file__).resolve().parent.parent / "presets"
     cases = [("defaults", Params())]
     for path in sorted(root.glob("*.json")):
