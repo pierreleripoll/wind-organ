@@ -76,7 +76,8 @@ The other options (`--chords`, `--floor`, `--cue`, `--ir`, `--device`) work as i
 - "Save" writes the preset file. It writes the knobs that differ from the defaults, and keeps the keys that the file already had. So a `preset.json` of the theremin keeps its mic and MIDI settings.
 - "Record" writes what you hear to `recordings/` (in the folder where you started it): a WAV, and a JSON with the knobs at the end of the recording. You can open that JSON as a preset.
 - The spectrum shows the output. Hover it to read a frequency and its note, for example to tune a pipe or a band. "bands and pipes" marks the band centers and the organ pipes on it. "Hold" keeps the average spectrum as a dashed line: change a knob, or switch A and B, and compare. "Over time" shows the spectrum of the last minute, where you see the gusts, the swell and the tremulant. Scroll to zoom on the frequencies, drag to move, and double-click to see all again.
-- The spectrum uses pyqtgraph. To draw it with OpenGL (on the GPU), start the window with `WIND_ORGAN_OPENGL=1`. It is a test: if the lines look bad or the window breaks, start it without.
+- The spectrum uses pyqtgraph, and draws with OpenGL (on the GPU). If the window breaks or the lines look bad, start it with `WIND_ORGAN_OPENGL=0`.
+- The window and the audio share Python, and a Qt call holds it (the GIL). So a slow chart makes the sound late: the DSP load goes over 100%. Keep the drawing in the window light (thin lines, numpy, no loop per block).
 - The status bar shows the DSP load (the share of the audio time that the engine uses) and the dropouts.
 
 If a knob value makes the engine fail, the window plays silence for 1 s, then starts a fresh engine and shows the error. "Reset engine" does the same by hand.

@@ -566,7 +566,7 @@ class Spectrum(QWidget):
         c = _color(self, QPalette.ColorRole.Highlight)
         fill = QColor(c)
         fill.setAlpha(45 if self._ref else 70)
-        self.curve.setPen(pg.mkPen(c, width=1.0 if self._ref else 1.2))
+        self.curve.setPen(pg.mkPen(c, width=1.0))  # 1 pixel: the fast path of Qt
         self.curve.setBrush(pg.mkBrush(fill))
 
     # guides: the band centers and the pipes, in the color of their layer
@@ -915,7 +915,9 @@ class Plot(QWidget):
         join = Qt.PenJoinStyle.RoundJoin
         if len(xs) > 2 * r.width() and np.all(np.diff(xs) >= 0):
             xs, ys = _thin(xs, ys)
-            join = Qt.PenJoinStyle.BevelJoin  # the same look on a dense line, 2 times faster
+            # 1 pixel wide: Qt draws it 25 times faster. It matters for the sound: a Qt
+            # call holds the GIL, so the audio thread waits while the window draws.
+            width, join = 1.0, Qt.PenJoinStyle.BevelJoin
         path = QPainterPath(QPointF(xs[0], ys[0]))
         for x, y in zip(xs[1:], ys[1:]):
             path.lineTo(float(x), float(y))
@@ -1895,7 +1897,9 @@ def run(player: Player, device=None, preset: str | None = None) -> None:
     """Open the window and play until it closes."""
     import sounddevice as sd
 
-    if os.environ.get("WIND_ORGAN_OPENGL") == "1":  # draw the spectrum on the GPU, to try
+    # The spectrum on the GPU: less drawing in the window, so less wait for the
+    # audio thread (a Qt call holds the GIL). WIND_ORGAN_OPENGL=0 turns it off.
+    if os.environ.get("WIND_ORGAN_OPENGL", "1") != "0":
         pg.setConfigOptions(useOpenGL=True)
     app = _app()
     audio = Audio(player)
