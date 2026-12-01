@@ -42,6 +42,7 @@ class Axis:
     unit: str = ""
     ticks: list = field(default_factory=list)   # [(value, text)]; empty = automatic
     hidden: bool = False
+    label: str = ""        # what the axis is, when the ticks don't say it
 
 
 @dataclass
@@ -170,7 +171,7 @@ def bands(p: Params, lv: Live) -> Figure:
             db = _db(_bandpass(fc, q, f) * g * k) + pink
             total += 10.0 ** (db / 10.0)
             fig.series.append(Series(f"{name} band", f, db, LAYER_COLOR[name], tag=name))
-        fig.spans.append(Span(p.mid_fc_lo, p.mid_fc_hi, "the mid band moves here with the pitch"))
+        fig.spans.append(Span(p.mid_fc_lo, p.mid_fc_hi, "mid band range"))
     else:
         m = E.storm(p, lv.amp)[0]
         q = 1.2 + (p.mid_q_max + 1.0) * (lv.amp ** 0.6) * (1.0 + E.STORM_MIDQ * m)
@@ -200,7 +201,8 @@ def storm_curves(p: Params, lv: Live) -> Figure:
         rows["depth"].append(depth / depth0 if depth0 > 0 else 1.0)
         rows["speed"].append(tau0 / tau if tau > 0 else 1.0)
         rows["drive"].append(drive / drive0)
-    fig = Figure("What storm does, against the level", Axis(0.0, 1.0, unit=""),
+    fig = Figure("What storm does, against the level",
+                 Axis(0.0, 1.0, unit="", label="level in the engine (pad level³)"),
                  Axis(0.0, 3.5, unit="×"), hlines=[(1.0, "")])
     for key, label, color, kind in (("high", "high band (hiss)", LAYER_COLOR["high"], "line"),
                                     ("mid", "mid band", LAYER_COLOR["mid"], "line"),
@@ -231,7 +233,7 @@ def saturation(p: Params, lv: Live) -> Figure:
     rms = math.sqrt(sum(v * v for v in lv.layers.values()))
     if lv.playing and rms > 0:
         fig.marks.append(Mark(min(rms, 1.5), "the wind now (RMS)", now=True))
-        fig.spans.append(Span(min(rms, 1.5), min(3.0 * rms, 1.5), "its peaks"))
+        fig.spans.append(Span(min(rms, 1.5), min(3.0 * rms, 1.5), "peaks"))
     return fig
 
 
@@ -264,17 +266,17 @@ def gusts(p: Params, lv: Live) -> Figure:
     t, lr, high, lift = _gust_trace(round(depth, 3), round(tau, 3), int(p.gust_layers),
                                     round(p.gust_sweep_s, 2), round(p.gust_bright, 2),
                                     round(p.eolian_depth, 2), 30.0)
-    if p.gust_sweep_s > 0.0:
-        fig.series += [Series("level, left", t, lr[:, 0], INK, tag="left"),
-                       Series("level, right", t, lr[:, 1], FAINT, tag="right")]
-    else:
-        fig.series.append(Series("level", t, lr[:, 0], INK, tag="level"))
+    # The level last: on top of the others.
     if p.gust_bright > 0.0:
-        fig.series.append(Series("high band level (gusts brighten)", t, high,
-                                 LAYER_COLOR["high"], "line", 1.2, tag="hiss"))
+        fig.series.append(Series("hiss (gusts brighten)", t, high, LAYER_COLOR["high"], "line", 1.0))
     if p.eolian_depth > 0.0:
-        fig.series.append(Series("mid and high band center (gusts raise the bands)", t, lift,
-                                 LAYER_COLOR["mid"], "dash", 1.2, tag="band center"))
+        fig.series.append(Series("band centers (gusts raise them)", t, lift, LAYER_COLOR["mid"],
+                                 "line", 1.0))
+    if p.gust_sweep_s > 0.0:
+        fig.series += [Series("level, right", t, lr[:, 1], FAINT, width=1.5),
+                       Series("level, left", t, lr[:, 0], INK, width=1.5)]
+    else:
+        fig.series.append(Series("level", t, lr[:, 0], INK, width=1.5))
     if p.storm > 0.0:
         fig.note = f"at the level now: depth {depth:.2f}, length {tau:.2f} s (storm)"
     return fig
@@ -337,7 +339,8 @@ def _whistle_list(p: Params, lv: Live) -> list:
 
 def whistles(p: Params, lv: Live) -> Figure:
     speed = np.linspace(0.0, 1.6, 161)
-    fig = Figure("Each whistle: when it sings, and its pitch", Axis(0.0, 1.6, unit=""),
+    fig = Figure("Each whistle: when it sings, and its pitch",
+                 Axis(0.0, 1.6, unit="", label="wind speed = level × gust"),
                  Axis(300.0, 10000.0, log=True, unit="Hz"))
     ws = _whistle_list(p, lv)
     if not ws:
@@ -525,7 +528,8 @@ def organic(p: Params, lv: Live) -> Figure:
     w = np.array([E.pipe_voice(x, o)[2][:3] for x in pp])
     breath = 1.0 + o * E.AIR_HESITATE * (1.0 - np.array([E._smooth01((x - E.SPEAK_LO) / E.SPEAK_W)
                                                          for x in pp]))
-    fig = Figure("How a pipe speaks, against the air pressure", Axis(0.0, 1.5, unit=""),
+    fig = Figure("How a pipe speaks, against the air pressure (swell × gust)",
+                 Axis(0.0, 1.5, unit=""),
                  Axis(0.0, 4.0, unit="×"), hlines=[(1.0, "")])
     fig.spans += [Span(0.0, E.SPEAK_LO, "breathes"), Span(E.OVERBLOW_AT, 1.5, "overblows")]
     fig.series += [Series("fundamental", pp, w[:, 0], LAYER_COLOR["organ"], tag="fundamental"),

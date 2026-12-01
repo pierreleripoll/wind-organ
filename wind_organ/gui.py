@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QKeySequence, QPainter, QPainterPath, QPalette, QPen, QShortcut
 from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QComboBox,
                                QDoubleSpinBox, QFileDialog, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
@@ -33,10 +33,11 @@ from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QButtonGroup, QCh
                                QTabWidget, QToolButton, QVBoxLayout, QWidget)
 
 from .chords import CHORDS, ChordPlayer, parse_chord
-from .cli import BLOCK, Player
+from .cli import BLOCK, LEVEL_CURVE, Player
 from .convolver import IR_DIR, find_ir
 from .engine import SR, WindOrgan, pitch_to_freq
-from .knobs import CHOICES, SOLO_LAYERS, Knob, layout, note_name, spec
+from .explain import CHARTS, FAINT, INK, Figure, Live
+from .knobs import CHOICES, SECTION_HELP, SOLO_LAYERS, Knob, layout, note_name, spec
 from .params import Params
 
 PRESETS = Path(__file__).resolve().parent.parent / "presets"
@@ -49,6 +50,10 @@ DB_LO, DB_HI = -110.0, -10.0
 METER_DB = -60.0    # bottom of the level meters
 ERROR_MUTE_S = 1.0  # after an engine error, silence for this long, then a fresh engine
 OTHER_IR = "\0other"
+# The categorical palette of the charts and meters (explain.LAYER_COLOR picks a
+# slot per layer). A fixed order, checked for color blindness, light and dark.
+PALETTE_LIGHT = ("#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647")
+PALETTE_DARK = ("#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef", "#eb6263")
 
 
 # --- audio ---
@@ -186,6 +191,19 @@ def _color(widget: QWidget, role: QPalette.ColorRole) -> QColor:
     return widget.palette().color(role)
 
 
+def _dark(widget: QWidget) -> bool:
+    return _color(widget, QPalette.ColorRole.Base).lightness() < 128
+
+
+def _ink(widget: QWidget, slot: int) -> QColor:
+    """A color of the charts: a palette slot, or INK / FAINT (the text colors)."""
+    if slot == INK:
+        return _color(widget, QPalette.ColorRole.Text)
+    if slot == FAINT:
+        return _color(widget, QPalette.ColorRole.PlaceholderText)
+    return QColor((PALETTE_DARK if _dark(widget) else PALETTE_LIGHT)[slot % 8])
+
+
 def _faint(label: QLabel) -> None:
     """Grey text, like a hint."""
     pal = label.palette()
@@ -195,7 +213,9 @@ def _faint(label: QLabel) -> None:
 
 class Pad(QWidget):
     """Drag to play, like the hands on the theremin: left/right = pitch, up = level.
-    The wheel moves the level. The dot shows where the wind is, also in autoplay."""
+    The wheel moves the level. The dot shows where the wind is, also in autoplay.
+    The engine gets level ** LEVEL_CURVE (the second number): the knobs and the
+    charts use that one."""
     moved = Signal(float, float)
 
     def __init__(self):
@@ -244,8 +264,8 @@ class Pad(QWidget):
         p.drawText(box, A.AlignRight | A.AlignBottom, "pitch →")
         p.setPen(_color(self, QPalette.ColorRole.Text))
         p.drawText(box, A.AlignRight | A.AlignTop,
-                   f"{pitch_to_freq(self.pitch):.0f} Hz   level {self.level:.2f}"
-                   + ("   autoplay" if self.auto else ""))
+                   f"{pitch_to_freq(self.pitch):.0f} Hz   level {self.level:.2f} → "
+                   f"{self.level ** LEVEL_CURVE:.2f}" + ("   autoplay" if self.auto else ""))
         c = QColor("#e8a33d") if self.auto else _color(self, QPalette.ColorRole.Highlight)
         fill = QColor(c)
         fill.setAlpha(90)
@@ -383,6 +403,297 @@ class Spectrum(QWidget):
             p.drawText(QPointF(x, 16), text)
 
 
+class Plot(QWidget):
+    """Draws one explain.Figure: what a group of knobs does. Hover to read the
+    values under the mouse."""
+    PAD_L, PAD_R, PAD_B = 46, 12, 20
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumSize(320, 170)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setMouseTracking(True)
+        self.fig: Figure | None = None
+        self.error = ""
+        self.hover: float | None = None
+        self.pad_t = 34.0   # the top of the plot area, under the legend (set by _header)
+
+    def set_figure(self, fig: Figure) -> None:
+        self.fig, self.error = fig, ""
+        self.update()
+
+    def set_error(self, text: str) -> None:
+        self.error = text
+        self.update()
+
+    def mouseMoveEvent(self, e):
+        self.hover = e.position().x()
+        self.update()
+
+    def leaveEvent(self, _):
+        self.hover = None
+        self.update()
+
+    # axes
+    def _area(self) -> QRectF:
+        return QRectF(self.PAD_L, self.pad_t, max(10, self.width() - self.PAD_L - self.PAD_R),
+                      max(10, self.height() - self.pad_t - self.PAD_B))
+
+    @staticmethod
+    def _t(ax, v):
+        """Value -> 0..1 along the axis."""
+        v = np.asarray(v, dtype=np.float64)
+        if ax.log:
+            return np.log(np.maximum(v, 1e-12) / ax.lo) / math.log(ax.hi / ax.lo)
+        return (v - ax.lo) / (ax.hi - ax.lo)
+
+    def _x(self, v, r: QRectF):
+        return r.left() + self._t(self.fig.x, v) * r.width()
+
+    def _y(self, v, r: QRectF):
+        return r.bottom() - self._t(self.fig.y, v) * r.height()
+
+    def _from_x(self, px: float, r: QRectF) -> float:
+        ax, t = self.fig.x, (px - r.left()) / r.width()
+        return ax.lo * (ax.hi / ax.lo) ** t if ax.log else ax.lo + t * (ax.hi - ax.lo)
+
+    @staticmethod
+    def _ticks(ax) -> list:
+        if ax.ticks:
+            return [(v, t) for v, t in ax.ticks if min(ax.lo, ax.hi) <= v <= max(ax.lo, ax.hi)]
+        if ax.log:
+            vals = [m * 10 ** e for e in range(-1, 6) for m in (1, 2, 5)]
+            vals = [v for v in vals if ax.lo <= v <= ax.hi]
+            if len(vals) > 8:
+                vals = [v for v in vals if str(v)[0] in "15"]
+        else:
+            raw = (ax.hi - ax.lo) / 4.0
+            mag = 10 ** math.floor(math.log10(raw))
+            step = min((m * mag for m in (1, 2, 2.5, 5, 10)), key=lambda st: abs(st - raw))
+            first = math.ceil(ax.lo / step - 1e-9) * step
+            vals = list(np.arange(first, ax.hi + step * 1e-6, step))
+        out = []
+        for v in vals:
+            if ax.unit == "Hz" and v >= 1000:
+                text = f"{v / 1000:g}k"
+            else:
+                text = f"{v:.4g}"
+            if ax.unit and ax.unit not in ("Hz",):
+                text += ax.unit if ax.unit in ("×", "%", "c") else f" {ax.unit}"
+            out.append((float(v), text))
+        return out
+
+    def _header(self, p: QPainter) -> list:
+        """Lay out the title, the note and the legend: [(kind, x, y, text, series)].
+        Sets self.pad_t, the top of the plot area."""
+        fig, w = self.fig, self.width() - 12
+        fm = p.fontMetrics()
+        items = [("title", 6.0, 14.0, fig.title, None)]
+        y = 14.0
+        if fig.note:
+            nw = fm.horizontalAdvance(fig.note)
+            if fm.horizontalAdvance(fig.title) + nw + 30 < w:
+                items.append(("note", 6.0 + w - nw, 14.0, fig.note, None))
+            else:
+                y += fm.height()
+                items.append(("note", 6.0, y, fig.note, None))
+        x = 6.0
+        y += fm.height()
+        for s in fig.series:
+            if not s.label:
+                continue
+            sw = 24 + fm.horizontalAdvance(s.label)
+            if x > 6.0 and x + sw > w:
+                x, y = 6.0, y + fm.height()
+            items.append(("legend", x, y, s.label, s))
+            x += sw
+        self.pad_t = y + 12
+        return items
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.fillRect(self.rect(), _color(self, QPalette.ColorRole.Base))
+        text, faint = _ink(self, INK), _ink(self, FAINT)
+        grid = _color(self, QPalette.ColorRole.Mid)
+        grid.setAlpha(110)
+        small = p.font()
+        small.setPointSizeF(max(6.5, small.pointSizeF() * 0.85))
+        A = Qt.AlignmentFlag
+        if self.error or self.fig is None:
+            p.setPen(faint)
+            p.drawText(self.rect(), A.AlignCenter | Qt.TextFlag.TextWordWrap, self.error or "")
+            return
+        fig = self.fig
+        p.setFont(small)
+        fm = p.fontMetrics()
+        for kind, x, y, t, s in self._header(p):
+            if kind == "legend":
+                c = _ink(self, s.color)
+                p.setPen(QPen(c, 2, Qt.PenStyle.DashLine if s.kind == "dash" else Qt.PenStyle.SolidLine))
+                if s.kind in ("dots", "sticks"):
+                    p.setBrush(c)
+                    p.drawEllipse(QPointF(x + 6, y - 4), 3, 3)
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                else:
+                    p.drawLine(QPointF(x, y - 4), QPointF(x + 12, y - 4))
+                p.setPen(text)
+                p.drawText(QPointF(x + 15, y), t)
+            elif kind == "title":
+                f = p.font()
+                p.setFont(self.font())
+                p.drawText(QPointF(x, y), t)
+                p.setFont(f)
+            else:
+                p.setPen(faint)
+                p.drawText(QPointF(x, y), t)
+        r = self._area()
+        # spans, grid, ticks
+        for sp in fig.spans:
+            x0, x1 = float(self._x(max(sp.lo, fig.x.lo), r)), float(self._x(min(sp.hi, fig.x.hi), r))
+            if x1 > x0:
+                band = QColor(grid)
+                band.setAlpha(45)
+                p.fillRect(QRectF(x0, r.top(), x1 - x0, r.height()), band)
+                p.setPen(faint)
+                p.drawText(QPointF(x0 + 3, r.bottom() - 4), sp.label)
+        if not fig.x.hidden:
+            right = -1e9
+            for v, t in self._ticks(fig.x):
+                xx = float(self._x(v, r))
+                p.setPen(QPen(grid, 1, Qt.PenStyle.DotLine))
+                p.drawLine(QPointF(xx, r.top()), QPointF(xx, r.bottom()))
+                tw = fm.horizontalAdvance(t)
+                if xx - tw / 2 > right + 6:   # skip a label that would touch the last one
+                    p.setPen(faint)
+                    p.drawText(QPointF(xx - tw / 2, r.bottom() + 3 + fm.ascent()), t)
+                    right = xx + tw / 2
+        if not fig.y.hidden:
+            for v, t in self._ticks(fig.y):
+                yy = float(self._y(v, r))
+                p.setPen(QPen(grid, 1, Qt.PenStyle.DotLine))
+                p.drawLine(QPointF(r.left(), yy), QPointF(r.right(), yy))
+                p.setPen(faint)
+                p.drawText(QRectF(0, yy - 8, self.PAD_L - 4, 16), A.AlignRight | A.AlignVCenter, t)
+        for y, t in fig.hlines:
+            yy = float(self._y(y, r))
+            p.setPen(QPen(faint, 1, Qt.PenStyle.DashLine))
+            p.drawLine(QPointF(r.left(), yy), QPointF(r.right(), yy))
+            if t:
+                p.drawText(QPointF(r.right() - 4 - fm.horizontalAdvance(t), yy - 3), t)
+        p.setClipRect(r.adjusted(-1, -6, 1, 1))
+        # marks under the data, the live mark on top; labels on rows that don't collide
+        placed: list[tuple[int, float, float]] = []
+        for mk in sorted(fig.marks, key=lambda m: (m.now, m.x)):
+            if not fig.x.lo <= mk.x <= fig.x.hi:
+                continue
+            xx = float(self._x(mk.x, r))
+            c = _color(self, QPalette.ColorRole.Highlight) if mk.now else _ink(self, mk.color)
+            if not mk.now and mk.color == FAINT and not mk.label:
+                c = QColor(grid)
+            p.setPen(QPen(c, 2 if mk.now else 1, Qt.PenStyle.SolidLine if mk.now or mk.label
+                          else Qt.PenStyle.DotLine))
+            p.drawLine(QPointF(xx, r.top()), QPointF(xx, r.bottom()))
+            if mk.label:
+                w = fm.horizontalAdvance(mk.label)
+                tx = xx + 3 if xx + 3 + w < r.right() else xx - 3 - w
+                row = 0
+                while any(rw == row and tx < b + 4 and tx + w > a - 4 for rw, a, b in placed):
+                    row += 1
+                placed.append((row, tx, tx + w))
+                p.setPen(text)
+                p.drawText(QPointF(tx, r.top() + fm.ascent() + 1 + row * fm.height()), mk.label)
+        # the data
+        for s in fig.series:
+            self._series(p, s, r)
+        p.setClipping(False)
+        if fig.x.label:
+            p.setPen(faint)
+            p.drawText(QRectF(r.left(), r.bottom() - 16, r.width() - 4, 14), A.AlignRight | A.AlignBottom,
+                       fig.x.label)
+        if self.hover is not None and r.left() <= self.hover <= r.right():
+            self._readout(p, r, text)
+
+    def _series(self, p: QPainter, s, r: QRectF) -> None:
+        if len(s.x) == 0:
+            return
+        c = _ink(self, s.color)
+        xs = np.asarray(self._x(s.x, r), dtype=np.float64)
+        ys = np.clip(np.asarray(self._y(s.y, r), dtype=np.float64), r.top() - 4, r.bottom() + 4)
+        width = 2.0 if isinstance(s.width, np.ndarray) else float(s.width)
+        if s.kind == "sticks":
+            p.setPen(QPen(c, 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            for x, y in zip(xs, ys):
+                p.drawLine(QPointF(x, r.bottom()), QPointF(x, y))
+            return
+        if s.kind == "dots":
+            p.setPen(QPen(_color(self, QPalette.ColorRole.Base), 2))
+            p.setBrush(c)
+            for x, y in zip(xs, ys):
+                p.drawEllipse(QPointF(x, y), 5, 5)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            return
+        if s.kind == "fade":
+            on = s.width > 0.7
+            pen = QPen(c, 1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            first = None
+            for i in range(len(xs) - 1):
+                if on[i] or on[i + 1]:
+                    first = i if first is None else first
+                    pen.setWidthF(float(max(s.width[i], s.width[i + 1])))
+                    p.setPen(pen)
+                    p.drawLine(QPointF(xs[i], ys[i]), QPointF(xs[i + 1], ys[i + 1]))
+            if first is not None and s.tag:
+                p.setPen(_ink(self, INK))
+                p.drawText(QPointF(xs[first] + 4, ys[first] - 4), s.tag)
+            return
+        path = QPainterPath(QPointF(xs[0], ys[0]))
+        for x, y in zip(xs[1:], ys[1:]):
+            path.lineTo(float(x), float(y))
+        if s.kind == "fill":
+            area = QPainterPath(path)
+            area.lineTo(float(xs[-1]), r.bottom())
+            area.lineTo(float(xs[0]), r.bottom())
+            area.closeSubpath()
+            fill = QColor(c)
+            fill.setAlpha(60)
+            p.fillPath(area, fill)
+        p.setPen(QPen(c, width, Qt.PenStyle.DashLine if s.kind == "dash" else Qt.PenStyle.SolidLine,
+                      Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.drawPath(path)
+
+    def _readout(self, p: QPainter, r: QRectF, text: QColor) -> None:
+        fig = self.fig
+        xv = self._from_x(self.hover, r)
+        p.setPen(QPen(text, 1, Qt.PenStyle.DotLine))
+        p.drawLine(QPointF(self.hover, r.top()), QPointF(self.hover, r.bottom()))
+        unit_x = "" if fig.x.unit in ("",) else f" {fig.x.unit}"
+        lines = [f"{xv:.3g}{unit_x}"]
+        for s in fig.series:
+            if not s.label or len(s.x) < 2 or s.kind in ("dots",):
+                continue
+            if s.kind == "sticks":
+                i = int(np.argmin(np.abs(np.log(np.maximum(s.x, 1e-9) / xv))))
+                lines.append(f"{s.label}: {s.x[i]:.0f} {fig.x.unit}, {s.y[i]:.1f} {fig.y.unit}")
+                continue
+            order = np.argsort(s.x)
+            if not s.x[order[0]] <= xv <= s.x[order[-1]]:
+                continue
+            yv = float(np.interp(xv, s.x[order], s.y[order]))
+            lines.append(f"{s.label}: {yv:.3g} {fig.y.unit}".rstrip())
+        fm = p.fontMetrics()
+        w = max(fm.horizontalAdvance(t) for t in lines) + 10
+        h = fm.height() * len(lines) + 6
+        x = self.hover + 8 if self.hover + 8 + w < self.width() else self.hover - 8 - w
+        box = QRectF(x, r.top() + 2, w, h)
+        bg = _color(self, QPalette.ColorRole.ToolTipBase)
+        bg.setAlpha(235)
+        p.fillRect(box, bg)
+        p.setPen(_color(self, QPalette.ColorRole.ToolTipText))
+        for i, t in enumerate(lines):
+            p.drawText(QPointF(box.left() + 5, box.top() + 3 + fm.ascent() + i * fm.height()), t)
+
+
 # --- one knob ---
 
 class KnobRow:
@@ -397,7 +708,9 @@ class KnobRow:
         self.typed = False
         self.changed = None
         k = knob
-        self.label = QLabel(k.name)
+        faint = _color(win, QPalette.ColorRole.PlaceholderText).name()
+        self.label = QLabel(f"{html.escape(k.label)}&nbsp; <span style='color:{faint}; "
+                            f"font-size:small'>{k.name}</span>")
         self.label.setToolTip(self._tooltip())
         self.label.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.label.customContextMenuRequested.connect(self._menu)
@@ -419,6 +732,8 @@ class KnobRow:
                     self.spin.setStepType(QAbstractSpinBox.StepType.AdaptiveDecimalStepType)
             if k.lo == 0 and "0 = off" in k.help:
                 self.spin.setSpecialValueText("off")
+            if k.unit:
+                self.spin.setSuffix(f" {k.unit}")
             self.spin.setKeyboardTracking(False)  # apply on Enter, not on each digit
             self.spin.setFixedWidth(110)
             self.spin.setAlignment(Qt.AlignmentFlag.AlignRight)
@@ -467,6 +782,11 @@ class KnobRow:
         self.reset.setToolTip("back to the preset value")
         self.reset.clicked.connect(self.back_to_ref)
         grid.addWidget(self.reset, row, 3)
+        for w in (self.label, self.slider, self.spin, self.check, self.combo, self.edit, self.picker,
+                  self.reset):
+            if w is not None:  # the mouse over it shows its help under the tabs
+                w.setProperty("knob", k.name)
+                w.installEventFilter(win)
 
     def _tooltip(self) -> str:
         k = self.k
@@ -537,6 +857,7 @@ class KnobRow:
         self.value = v
         self._suffix(v)
         self.win.set_param(self.k.name, v)
+        self.win.show_help(self.k.name)
         self.mark()
 
     def _suffix(self, v) -> None:
@@ -652,12 +973,14 @@ class Window(QMainWindow):
         self.rec_t0 = 0.0
         self.pipes_key = None
         self.title_key = None
+        self.help_key = None
+        self.charts: list[tuple[Plot, object]] = []  # (plot, explain function)
         self._build()
         self.sync(force=True)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
         self.timer.start(TICK_MS)
-        self.resize(1320, 900)
+        self.resize(1440, 960)
 
     @property
     def slot(self) -> Slot:
@@ -672,7 +995,14 @@ class Window(QMainWindow):
             v = QVBoxLayout(page)
             for gname, knobs in groups.items():
                 box = QGroupBox(gname)
-                grid = QGridLayout(box)
+                outer = QHBoxLayout(box)
+                left = QVBoxLayout()
+                if gname in SECTION_HELP:
+                    about = QLabel(SECTION_HELP[gname])
+                    about.setWordWrap(True)
+                    _faint(about)
+                    left.addWidget(about)
+                grid = QGridLayout()
                 grid.setColumnMinimumWidth(0, 150)
                 grid.setColumnStretch(1, 1)
                 r = 0
@@ -680,6 +1010,16 @@ class Window(QMainWindow):
                     row = KnobRow(self, k, grid, r)
                     self.rows[k.name] = row
                     r += row.rows
+                left.addLayout(grid)
+                left.addStretch(1)
+                outer.addLayout(left, 3)
+                if CHARTS.get(gname):
+                    col = QVBoxLayout()
+                    for fn in CHARTS[gname]:
+                        plot = Plot()
+                        self.charts.append((plot, fn))
+                        col.addWidget(plot)
+                    outer.addLayout(col, 2)
                 v.addWidget(box)
             v.addStretch(1)
             scroll = QScrollArea()
@@ -689,17 +1029,32 @@ class Window(QMainWindow):
             tabs.addTab(scroll, tab)
         self.tabs = tabs
 
+        self.help = QLabel()
+        self.help.setWordWrap(True)
+        self.help.setTextFormat(Qt.TextFormat.RichText)
+        self.help.setFrameShape(QFrame.Shape.StyledPanel)
+        self.help.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.help.setMinimumHeight(self.help.fontMetrics().height() * 3 + 14)
+        self.help.setContentsMargins(6, 4, 6, 4)
+        self.help.setText("Move the mouse over a knob to read what it does.")
+        _faint(self.help)
+        right = QWidget()
+        rv = QVBoxLayout(right)
+        rv.setContentsMargins(0, 0, 0, 0)
+        rv.addWidget(tabs, 1)
+        rv.addWidget(self.help)
+
         side = QSplitter(Qt.Orientation.Horizontal)
         side.addWidget(self._play_panel())
-        side.addWidget(tabs)
+        side.addWidget(right)
         side.setStretchFactor(1, 1)
-        side.setSizes([360, 960])
+        side.setSizes([340, 1100])
         self.spectrum = Spectrum()
         main = QSplitter(Qt.Orientation.Vertical)
         main.addWidget(side)
         main.addWidget(self.spectrum)
         main.setStretchFactor(0, 1)
-        main.setSizes([680, 190])
+        main.setSizes([760, 180])
         self.setCentralWidget(main)
 
         self.load_label = QLabel()
@@ -765,6 +1120,9 @@ class Window(QMainWindow):
         gl = QVBoxLayout(g)
         self.pad = Pad()
         self.pad.moved.connect(self._pad_moved)
+        self.pad.setToolTip(f"Drag to play: left/right = pitch, up = level. The wheel moves the level. "
+                            f"The engine gets the level ^ {LEVEL_CURVE:g} (the number after the "
+                            f"arrow): the knobs like the organ start level, and the charts, use it.")
         gl.addWidget(self.pad, 1)
         row = QHBoxLayout()
         self.auto_check = QCheckBox("autoplay")
@@ -877,6 +1235,50 @@ class Window(QMainWindow):
             c = int(round((m - round(m)) * 100))
             names.append(note_name(m) + (f" {c:+d}c" if c else ""))
         return "pipes: " + "   ".join(names)
+
+    def show_help(self, name: str) -> None:
+        """The help of a knob, under the tabs: what it does, its range, its values."""
+        row = self.rows.get(name)
+        if row is None:
+            return
+        k = row.k
+        ref = getattr(self.slot.ref, name)
+        key = (name, _fmt(ref), self.cur)
+        if key == self.help_key:
+            return
+        self.help_key = key
+        faint = _color(self, QPalette.ColorRole.PlaceholderText).name()
+        unit = f" {k.unit}" if k.unit else ""
+        if k.kind in ("int", "float"):
+            facts = (f"From {_fmt(k.lo)} to {_fmt(k.hi)}{unit}{' (log slider)' if k.log else ''}. "
+                     f"Default {_fmt(k.default)}. In the preset: {_fmt(ref)}.")
+        else:
+            facts = f"Default {html.escape(repr(k.default))}. In the preset: {html.escape(repr(ref))}."
+        self.help.setText(f"<b>{html.escape(k.label)}</b> &nbsp;<span style='color:{faint}'>{name}"
+                          f"</span><br>{html.escape(k.help or 'No help text in params.py yet.')}"
+                          f"<br><span style='color:{faint}'>{facts}</span>")
+        self.help.setPalette(self.palette())  # normal text, not the faint start text
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.Type.Enter:
+            name = obj.property("knob")
+            if name:
+                self.show_help(name)
+        return super().eventFilter(obj, ev)
+
+    def _charts(self, force: bool = False) -> None:
+        """Redraw the charts that are on the screen (force: all those of the tab)."""
+        plots = [(pl, fn) for pl, fn in self.charts
+                 if pl.isVisible() and (force or not pl.visibleRegion().isEmpty())]
+        if not plots:
+            return
+        p = copy.copy(self.slot.params)
+        lv = Live.of(self.player.synth)
+        for plot, fn in plots:
+            try:
+                plot.set_figure(fn(p, lv))
+            except Exception as e:  # a chart must never stop the window
+                plot.set_error(f"{fn.__name__}: {type(e).__name__}: {e}")
 
     def _title(self) -> None:
         dirty = {n: s.dirty(self.player.chord_auto) for n, s in self.slots.items()}
@@ -1090,6 +1492,7 @@ class Window(QMainWindow):
         if self.spectrum.isVisible():
             self.spectrum.feed(au.ring)
         self.sync()
+        self._charts()
         mode = 0 if not chord_auto or chords is None else 1 + ("piece", "wander").index(chords.mode)
         if self.chord_mode.currentIndex() != mode:
             with quiet(self.chord_mode):
@@ -1219,6 +1622,11 @@ def _self_test(out_dir: str) -> None:
         run_blocks(30 + rng.randrange(5))
         name = win.tabs.tabText(i).lower()
         win.grab().save(str(out / f"gui-{i}-{name}.png"))
+        win._charts(force=True)
+        shown = [pl for pl, _ in win.charts if pl.isVisible()]
+        assert shown and all(pl.fig is not None and not pl.error for pl in shown), \
+            [pl.error for pl in shown]
+        win.tabs.currentWidget().widget().grab().save(str(out / f"page-{i}-{name}.png"))
     win.slots["A"].ref = copy.copy(win.slots["A"].params)  # no question on close
     win.slots["B"].ref = copy.copy(win.slots["B"].params)
     win.close()
