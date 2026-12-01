@@ -53,7 +53,7 @@ In the keyboard UI:
 
 ## Play in a window
 
-`--gui` opens a window with a slider for each knob. The sound changes while you move them, so you can tune a preset by ear. Install the `gui` extra first (PySide6, about 100 MB):
+`--gui` opens a window with a slider for each knob. The sound changes while you move them, so you can tune a preset by ear. Install the `gui` extra first (PySide6 and pyqtgraph, about 100 MB):
 
 ```bash
 uv pip install --python .venv/bin/python -e '.[play,gui]'
@@ -75,7 +75,8 @@ The other options (`--chords`, `--floor`, `--cue`, `--ir`, `--device`) work as i
 - "A" and "B" are two slots. Each slot has its own knobs and its own preset. Change B, then click A and B in turn to compare. "Copy A → B" starts B from A again. You can also load two presets, one in each slot.
 - "Save" writes the preset file. It writes the knobs that differ from the defaults, and keeps the keys that the file already had. So a `preset.json` of the theremin keeps its mic and MIDI settings.
 - "Record" writes what you hear to `recordings/` (in the folder where you started it): a WAV, and a JSON with the knobs at the end of the recording. You can open that JSON as a preset.
-- The spectrum shows the output. Hover it to read a frequency and its note, for example to tune a pipe or a band. "bands and pipes" marks the band centers and the organ pipes on it. "Hold" keeps the average spectrum as a dashed line: change a knob, or switch A and B, and compare. "Over time" shows the spectrum of the last minute, where you see the gusts, the swell and the tremulant.
+- The spectrum shows the output. Hover it to read a frequency and its note, for example to tune a pipe or a band. "bands and pipes" marks the band centers and the organ pipes on it. "Hold" keeps the average spectrum as a dashed line: change a knob, or switch A and B, and compare. "Over time" shows the spectrum of the last minute, where you see the gusts, the swell and the tremulant. Scroll to zoom on the frequencies, drag to move, and double-click to see all again.
+- The spectrum uses pyqtgraph. To draw it with OpenGL (on the GPU), start the window with `WIND_ORGAN_OPENGL=1`. It is a test: if the lines look bad or the window breaks, start it without.
 - The status bar shows the DSP load (the share of the audio time that the engine uses) and the dropouts.
 
 If a knob value makes the engine fail, the window plays silence for 1 s, then starts a fresh engine and shows the error. "Reset engine" does the same by hand.

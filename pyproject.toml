@@ -14,7 +14,7 @@ dependencies = [
 [project.optional-dependencies]
 play = ["sounddevice>=0.5"]  # only for the CLI / live audio; the engine itself doesn't need it
 touchpad = ["evdev>=1.7"]  # only for --touchpad: Linux only, builds with a C compiler and the kernel headers
-gui = ["PySide6-Essentials>=6.7"]  # only for --gui: the window with the sliders
+gui = ["PySide6-Essentials>=6.7", "pyqtgraph>=0.13.7"]  # only for --gui: the window with the sliders, and its live spectrum
 
 [project.scripts]
 wind-organ = "wind_organ.cli:main"
