@@ -64,23 +64,25 @@ uv pip install --python .venv/bin/python -e '.[play,gui]'
 
 The other options (`--chords`, `--floor`, `--cue`, `--ir`, `--device`) work as in the keyboard UI. The window runs on Wayland and on X11.
 
-- The tabs hold all the knobs of [`wind_organ/params.py`](wind_organ/params.py). Hover a name to read its comment, its range and its default.
+- The tabs hold all the knobs of [`wind_organ/params.py`](wind_organ/params.py). Each knob has a plain name, with its field name in grey (the key in the preset files). Move the mouse over a knob: the box under the tabs shows its comment, its range, its default and its preset value.
+- Each group of knobs has a short text and a chart of what the knobs do: the shape of the band filters, the storm curves, 30 s of gusts, the whistles, the organ partials and swell, how a pipe speaks, the reverb decay per frequency. The charts redraw when you move a knob, and a blue line marks what the wind does now. Hover a chart to read its values. The charts use the code of the engine (see [`wind_organ/explain.py`](wind_organ/explain.py)).
+- The pad shows two levels, for example `level 0.80 → 0.51`. The engine gets the second one (the first one to the power 3). The knobs like the organ start level, and the charts, use it.
 - A bold name differs from the preset. Click the arrow at the end of the row, or double-click the slider, to go back to the preset value. Right-click the name to go back to the default.
 - A click on a number box lets you type a value. Press Enter to apply it. The mouse wheel changes a slider or a box only after you click it, so the wheel scrolls the tab.
 - The pad plays the wind with the mouse: left and right move the pitch, up and down the level. The wind stays where you let go. A drag stops the autoplay, like the arrow keys.
 - "Drone" fades the organ in and out (the `d` key). The chord list starts the chords of the piece, in order or as a random walk.
-- "Solo" plays only the layers that you tick.
+- "Layers" shows how loud each layer is now (low, mid, high, bourdon, chord, whistle, organ), in the color of the layer in the charts. Tick a layer to play only the ticked layers (solo). The others go faint.
 - "A" and "B" are two slots. Each slot has its own knobs and its own preset. Change B, then click A and B in turn to compare. "Copy A → B" starts B from A again. You can also load two presets, one in each slot.
 - "Save" writes the preset file. It writes the knobs that differ from the defaults, and keeps the keys that the file already had. So a `preset.json` of the theremin keeps its mic and MIDI settings.
 - "Record" writes what you hear to `recordings/` (in the folder where you started it): a WAV, and a JSON with the knobs at the end of the recording. You can open that JSON as a preset.
-- The spectrum shows the output. Hover it to read a frequency and its note, for example to tune a pipe or a band.
+- The spectrum shows the output. Hover it to read a frequency and its note, for example to tune a pipe or a band. "bands and pipes" marks the band centers and the organ pipes on it. "Hold" keeps the average spectrum as a dashed line: change a knob, or switch A and B, and compare. "Over time" shows the spectrum of the last minute, where you see the gusts, the swell and the tremulant.
 - The status bar shows the DSP load (the share of the audio time that the engine uses) and the dropouts.
 
 If a knob value makes the engine fail, the window plays silence for 1 s, then starts a fresh engine and shows the error. "Reset engine" does the same by hand.
 
 The window asks for a bigger audio buffer ("high" latency, about 35 ms instead of 9 ms on this laptop), so a busy window does not cause a dropout. So the knobs and the pad reach the sound a bit later than in the keyboard UI.
 
-To add a knob to the window, add it to `RANGES` and `LAYOUT` in [`wind_organ/knobs.py`](wind_organ/knobs.py). Its help comes from its comment in `params.py`.
+To add a knob to the window, add it to `RANGES`, `LABELS` and `LAYOUT` in [`wind_organ/knobs.py`](wind_organ/knobs.py). Its help comes from its comment in `params.py`. A new group of `LAYOUT` also needs a text in `SECTION_HELP`, and a chart in `CHARTS` of [`wind_organ/explain.py`](wind_organ/explain.py) (an empty list is fine).
 
 ## Play with the touchpad
 
@@ -294,7 +296,7 @@ All knobs, with their defaults and a short comment, are in [`wind_organ/params.p
 
 The self-tests of the DSP parts run with `.venv/bin/python -m wind_organ.tube` and `.venv/bin/python -m wind_organ.convolver`. `.venv/bin/python -m wind_organ.touchpad` tests the touchpad mapping and its thread on a fake device: it needs no touchpad and no evdev.
 
-`.venv/bin/python -m wind_organ.knobs` makes sure that each knob of `Params` has a range and a place in the window, and that the presets fit in the ranges. The window has its own test, with no screen and no sound card. It writes a screenshot of each tab:
+`.venv/bin/python -m wind_organ.knobs` makes sure that each knob of `Params` has a range, a plain name and a place in the window, and that the presets fit in the ranges. `.venv/bin/python -m wind_organ.explain` draws every chart with every preset, and makes sure that each one is fast enough for the screen. The window has its own test, with no screen and no sound card. It writes a screenshot of each tab:
 
 ```bash
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m wind_organ.gui shots/
