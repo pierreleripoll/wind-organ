@@ -310,7 +310,7 @@ def main(argv=None) -> None:
         try:
             from .gui import run as run_gui
         except ImportError as e:
-            sys.exit(f"wind-organ: --gui needs PySide6 ({e}). Install the gui extra:\n"
+            sys.exit(f"wind-organ: --gui needs PySide6 and pyqtgraph ({e}). Install the gui extra:\n"
                      "  uv pip install --python .venv/bin/python -e '.[play,gui]'")
         run_gui(player, device, args.preset)
     elif args.no_tui:

@@ -133,15 +133,9 @@ class StereoReverb:
         # inside a sub-block (lets the whole sub-block vectorize).
         self.max_sub = max(1, min(self.delays) - 1)
 
-    def process(self, dry: np.ndarray, room: float, damping: float,
-                bass: float = 0.0) -> np.ndarray:
-        """dry: (frames, 2). Returns wet (frames, 2). bass 0..1 lengthens the
-        low-frequency tail (warm bloom); 0 = neutral (identical to no bloom)."""
-        frames = dry.shape[0]
-        room = float(np.clip(room, 0.0, 1.0))
-        damping = float(np.clip(damping, 0.0, 1.0))
-        bass = float(np.clip(bass, 0.0, 1.0))
-
+    def _loop(self, room: float, damping: float, bass: float):
+        """The feedback of each line: its decay gain g, the damping lowpass
+        coefficient, and the bass-bloom DC boost per line (None when bass is 0)."""
         rt60 = _RT60_MIN * (_RT60_MAX / _RT60_MIN) ** room
         delays = np.asarray(self.delays, dtype=np.float64)
         g = 10.0 ** (-3.0 * delays / (rt60 * self.sr))   # Jot per-line decay gains
@@ -152,6 +146,37 @@ class StereoReverb:
         # hard cap. bj is the shelf's DC boost relative to the broadband gain g.
         kbass = 1.0 + _BASS_MAX * bass
         bj = g ** (1.0 / kbass - 1.0) if bass > 0.0 else None  # per-line DC boost (>= 1)
+        return g, damp1, bj
+
+    def decay_times(self, freqs: np.ndarray, room: float, damping: float,
+                    bass: float = 0.0) -> np.ndarray:
+        """The RT60 of the tail at each frequency (s): the time a tone takes to
+        fall by 60 dB. From the loop gain of each line, averaged over the lines.
+        For a UI: it shows what room, damping and bass do."""
+        room = float(np.clip(room, 0.0, 1.0))
+        damping = float(np.clip(damping, 0.0, 1.0))
+        bass = float(np.clip(bass, 0.0, 1.0))
+        g, damp1, bj = self._loop(room, damping, bass)
+        z1 = np.exp(-2j * math.pi * np.asarray(freqs, dtype=np.float64) / self.sr)  # z^-1
+        h = np.abs((1.0 - damp1) / (1.0 - damp1 * z1))
+        shelf = (1.0 - self.shelf_c) / (1.0 - self.shelf_c * z1)
+        out = np.zeros(len(z1))
+        for j, d in enumerate(self.delays):
+            loop = g[j] * h * (np.abs(1.0 + (bj[j] - 1.0) * shelf) if bj is not None else 1.0)
+            db_per_s = 20.0 * np.log10(np.maximum(loop, 1e-12)) * self.sr / d
+            out += -60.0 / np.minimum(db_per_s, -1e-9)
+        return out / len(self.delays)
+
+    def process(self, dry: np.ndarray, room: float, damping: float,
+                bass: float = 0.0) -> np.ndarray:
+        """dry: (frames, 2). Returns wet (frames, 2). bass 0..1 lengthens the
+        low-frequency tail (warm bloom); 0 = neutral (identical to no bloom)."""
+        frames = dry.shape[0]
+        room = float(np.clip(room, 0.0, 1.0))
+        damping = float(np.clip(damping, 0.0, 1.0))
+        bass = float(np.clip(bass, 0.0, 1.0))
+
+        g, damp1, bj = self._loop(room, damping, bass)
         shelf_c = self.shelf_c
 
         # --- pre-delay + early reflections (feed-forward, whole block at once) ---

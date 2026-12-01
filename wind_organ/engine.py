@@ -142,6 +142,9 @@ TUBE_F_MAX = 3000.0        # pipes above this stay sines (Hz)
 WIND_CHORD_BOOST = 1.6
 WIND_CHORD_GUST = 1.0      # extra gust swell on the chord: it comes and goes with the gusts
 
+# Level of each band of the 3-band wind (low, mid, high), on top of its gain.
+BAND_GAINS = (4.0, 1.5, 1.5)
+
 # Speaker protection on the final bus.
 SUBSONIC_HP_ORDER = 4      # 24 dB/oct: reduces, not just flattens, excursion below cutoff
 OUTPUT_CEILING = 0.89      # limiter target peak (~ -1 dBFS)
@@ -172,11 +175,109 @@ def build_biquad_bandpass(fc: float, Q: float, sr: int):
     return b / a[0], a / a[0]
 
 
+# The small pieces of maths below are used by the engine, and by explain.py to
+# draw what a knob does. Change them here, and the charts follow.
+
+def storm(p: Params, amp: float) -> tuple[float, float, float, float, float]:
+    """How the level changes the character of the wind (Params.storm). Returns
+    m (grows near full level), soft (grows as you play quieter), and at this
+    level: the drive, the gust depth and the gust time (s)."""
+    s = p.storm
+    m = s * (amp ** 1.5)
+    soft = s * (1.0 - amp)
+    drive = p.drive * (1.0 + STORM_DRIVE * m)
+    depth = min(0.95, p.gust_depth * (1.0 + STORM_GUST_DEPTH * m))
+    tau = p.gust_tau_s * (1.0 - STORM_GUST_TAU * m)
+    return m, soft, drive, depth, tau
+
+
+def wind_bands(p: Params, tilt: float, amp: float, q_mod: float = 1.0, gust_mod: float = 1.0,
+               bright_up: float = 1.0, sr: int = SR) -> tuple:
+    """The three bands of the 3-band wind for one block: ((center Hz, Q, gain),)
+    for low, mid and high. tilt: the 0..1 pitch position. amp: the level."""
+    m, soft = storm(p, amp)[:2]
+    mid_fc = p.mid_fc_lo * (p.mid_fc_hi / p.mid_fc_lo) ** tilt
+    mid_Q = (1.2 + p.mid_q_max * (amp ** 0.6) * (1.0 + STORM_MIDQ * m)) * q_mod
+
+    # Eolian coupling: a gust lifts the formant centers (mid + high only, not
+    # the played pitch), so the whistle rises as it swells.
+    high_fc = p.high_fc
+    if p.eolian_depth > 0.0:
+        lift = 1.0 + p.eolian_depth * (gust_mod - 1.0)
+        mid_fc = max(20.0, min(sr * 0.45, mid_fc * lift))
+        high_fc = max(20.0, min(sr * 0.45, p.high_fc * lift))
+
+    # Muffle the mid AND high bands for the soft breeze. The high band is
+    # pitch-gated (tilt**3 ~ 0 at low pitch), so the mid band, which is the
+    # body you hear there, has to be darkened too.
+    g_dark = 1.0 - STORM_SOFT_DARK * soft
+    g_low = ((1.0 - tilt) * 0.6 + 0.3) * (1.0 + STORM_SOFT_BODY * soft)
+    g_mid = 0.7 * g_dark
+    g_high = (tilt ** 3) * p.high_band_gain * (1.0 + STORM_HIGH * m) * g_dark
+    if bright_up != 1.0:
+        g_mid *= bright_up ** GUST_BRIGHT_MID
+        g_high *= bright_up ** GUST_BRIGHT_HIGH
+    return (p.low_fc, p.low_q, g_low), (mid_fc, mid_Q, g_mid), (high_fc, p.high_q, g_high)
+
+
+def swell_step(swell: float, amp: float, p: Params, dt: float) -> float:
+    """The organ swell after dt seconds of wind at level amp. It only builds
+    while the level sits above organ_threshold, rising over organ_rise_s and
+    fading over organ_fall_s. organ_follow < 1 blends towards a steady drone
+    that ignores the level."""
+    follow = max(0.0, min(1.0, p.organ_follow))
+    demand = max(0.0, (amp - p.organ_threshold) / max(1e-6, 1.0 - p.organ_threshold))
+    demand = (follow * demand + (1.0 - follow)) * max(0.0, min(1.0, p.organ_gate))
+    tau = p.organ_rise_s if demand > swell else p.organ_fall_s
+    alpha = 1.0 - math.exp(-dt / max(tau, 0.05))
+    return swell + (demand - swell) * alpha
+
+
+def organ_partials(p: Params, bright: float) -> np.ndarray:
+    """The level of each partial of a pipe (ORGAN_MULTS), summing to 1.
+    Brightness pulls down the partials above the root; the sum stays 1, so the
+    overall level holds as it moves."""
+    amps = ORGAN_AMPS.copy()
+    amps[6] = ORGAN_AMP7 * max(0.0, min(1.0, p.organ_harm7))
+    amps[ORGAN_MULTS >= 2.0] *= (1.0 - BRIGHT_TAPER) + BRIGHT_TAPER * bright
+    amps /= max(amps.sum(), 1e-9)
+    return amps
+
+
+def soften(amps: np.ndarray, f: float, tone_hz: float) -> np.ndarray:
+    """organ_tone_hz: the partials of a pipe at f lose 12 dB/oct above tone_hz."""
+    if tone_hz > 0.0:
+        return amps / (1.0 + (ORGAN_MULTS * f / tone_hz) ** 2)
+    return amps
+
+
+def pipe_voice(pp: float, organic: float) -> tuple[float, float, np.ndarray]:
+    """organ_organic: how a pipe speaks at the air pressure pp. Returns speak
+    (0 = it only breathes, 1 = it speaks), over (1 = it overblows) and the weight
+    of each partial (ORGAN_MULTS), before the flicker."""
+    speak = _smooth01((pp - SPEAK_LO) / SPEAK_W)
+    over = _smooth01((pp - OVERBLOW_AT) / OVERBLOW_W)
+    w = np.ones(len(ORGAN_MULTS))
+    w[0] = max(0.0, 1.0 - organic * (1.0 - speak) - organic * OVERBLOW_DROP * over)
+    w[1] = 1.0 + organic * (HESITATE_OCT * (1.0 - speak) + OVERBLOW_OCT * over)
+    w[2] = 1.0 + organic * HESITATE_TWELFTH * (1.0 - speak)
+    return speak, over, w
+
+
+def subsonic_sos(fc: float, sr: int) -> np.ndarray:
+    """The speaker protection high-pass (Params.subsonic_hp_hz), as SOS."""
+    return butter(SUBSONIC_HP_ORDER, max(5.0, min(fc, sr * 0.45)) / (sr / 2.0),
+                  btype="high", output="sos")
+
+
 class WindOrgan:
     """One synth voice with its own filter, LFO and reverb state.
 
-    Not thread-safe: call it from the audio thread only. Read-only outputs for a
-    UI: `tilt` (0..1 pitch position of the last block) and `organ_swell` (0..1)."""
+    Not thread-safe: call it from the audio thread only. Read-only outputs of
+    the last block, for a UI: `tilt` (0..1 pitch position), `organ_swell` (0..1),
+    `freq` (Hz), `amp` (the level), `gust` (the gust on the level, around 1),
+    `drive` (the drive with storm), `pressure` (the air on the organ pipes) and
+    `layers` (the RMS of each layer before the drive, by solo name)."""
 
     def __init__(self, sr: int = SR, seed: int | None = None):
         self.sr = sr
@@ -245,10 +346,15 @@ class WindOrgan:
         self.limiter_gain = 1.0
 
         self.tilt = 0.0
+        self.freq = 0.0
+        self.amp = 0.0
+        self.gust = 1.0
+        self.drive = 1.0
+        self.pressure = 0.0
+        self.layers: dict[str, float] = {}
 
     def _build_sub_hp(self, fc: float):
-        return butter(SUBSONIC_HP_ORDER, max(5.0, min(fc, self.sr * 0.45)) / (self.sr / 2.0),
-                      btype="high", output="sos")
+        return subsonic_sos(fc, self.sr)
 
     def _lfo_step(self, prev: float, alpha: float, depth: float,
                   rng: np.random.Generator | None = None) -> tuple[float, float]:
@@ -278,10 +384,7 @@ class WindOrgan:
         # Storm morph: the level drives the wind's CHARACTER, not just its loudness.
         # `m` is biased to the loud end (amp^1.5) so soft play stays calm; `soft`
         # grows as you play quieter. At storm=0 every value below is the plain one.
-        s = p.storm
-        m = s * (amp ** 1.5)
-        soft = s * (1.0 - amp)
-        drive_eff = p.drive * (1.0 + STORM_DRIVE * m)
+        m, soft, drive_eff, gust_depth_eff, gust_tau_eff = storm(p, amp)
 
         # Two independent white noises for left/right, correlated by rho. A linear
         # mix of independent noises stays flat at every width, in stereo AND summed
@@ -301,19 +404,7 @@ class WindOrgan:
         # organ needs it, so the organ can follow the same gusts.
         if p.use_gust or p.organ_mode:
             # storm: bigger and faster gusts when loud, gentle slow breath when soft.
-            gust_depth_eff = min(0.95, p.gust_depth * (1.0 + STORM_GUST_DEPTH * m))
-            gust_tau_eff = p.gust_tau_s * (1.0 - STORM_GUST_TAU * m)
-            gust_alpha = 1.0 - math.exp(-(frames / sr) / max(gust_tau_eff, 0.05))
-            self.gust_state, gust_mod = self._lfo_step(self.gust_state, gust_alpha, gust_depth_eff)
-            # Fractal turbulence: faster, shallower layers an octave apart with
-            # 1/f-decaying depth, summed as deviations around 1.
-            for li in range(min(int(p.gust_layers) - 1, len(self.gust_extra_states))):
-                scale = 2.0 ** (li + 1)
-                sub_alpha = 1.0 - math.exp(-(frames / sr) / max(gust_tau_eff / scale, 0.02))
-                self.gust_extra_states[li], sub_mod = self._lfo_step(
-                    self.gust_extra_states[li], sub_alpha, gust_depth_eff / scale)
-                gust_mod += sub_mod - 1.0
-            gust_mod = 1.0 + max(-0.95, min(0.95, gust_mod - 1.0))
+            gust_mod = self._gust(frames, gust_depth_eff, gust_tau_eff, p.gust_layers)
         else:
             gust_mod = 1.0
         # The level and the gust change once per block. Ramp the wind level
@@ -336,11 +427,7 @@ class WindOrgan:
         if p.gust_bright > 0.0 and p.use_gust:
             bright_up = max(0.05, gust_mod) ** p.gust_bright
 
-        if p.q_drift_depth > 0.0:
-            q_alpha = 1.0 - math.exp(-(frames / sr) / max(p.q_drift_tau_s, 0.05))
-            self.q_drift_state, q_mod = self._lfo_step(self.q_drift_state, q_alpha, p.q_drift_depth)
-        else:
-            q_mod = 1.0
+        q_mod = self._q_drift(frames, p)
 
         # Each layer goes into `comp` so Params.solo can isolate any subset.
         comp: dict[str, np.ndarray] = {}
@@ -350,39 +437,19 @@ class WindOrgan:
         self.tilt = tilt
 
         if p.use_3band:
-            mid_fc = p.mid_fc_lo * (p.mid_fc_hi / p.mid_fc_lo) ** tilt
-            mid_Q = (1.2 + p.mid_q_max * (amp ** 0.6) * (1.0 + STORM_MIDQ * m)) * q_mod
-
-            # Eolian coupling: a gust lifts the formant centers (mid + high only, not
-            # the played pitch), so the whistle rises as it swells.
-            high_fc_eff = p.high_fc
-            if p.eolian_depth > 0.0:
-                lift = 1.0 + p.eolian_depth * (gust_mod - 1.0)
-                mid_fc = max(20.0, min(sr * 0.45, mid_fc * lift))
-                high_fc_eff = max(20.0, min(sr * 0.45, p.high_fc * lift))
-
-            low_b, low_a = build_biquad_bandpass(p.low_fc, p.low_q, sr)
+            (low_fc, low_q, g_low), (mid_fc, mid_Q, g_mid), (high_fc, high_q, g_high) = wind_bands(
+                p, tilt, amp, q_mod, gust_mod, bright_up, sr)
+            low_b, low_a = build_biquad_bandpass(low_fc, low_q, sr)
             mid_b, mid_a = build_biquad_bandpass(mid_fc, mid_Q, sr)
-            high_b, high_a = build_biquad_bandpass(high_fc_eff, p.high_q, sr)
+            high_b, high_a = build_biquad_bandpass(high_fc, high_q, sr)
 
             low, self.low_zi = lfilter(low_b, low_a, src, axis=0, zi=self.low_zi)
             mid, self.mid_zi = lfilter(mid_b, mid_a, src, axis=0, zi=self.mid_zi)
             high, self.high_zi = lfilter(high_b, high_a, src, axis=0, zi=self.high_zi)
 
-            # Muffle the mid AND high bands for the soft breeze. The high band is
-            # pitch-gated (tilt**3 ~ 0 at low pitch), so the mid band, which is the
-            # body you hear there, has to be darkened too.
-            g_dark = 1.0 - STORM_SOFT_DARK * soft
-            g_low = ((1.0 - tilt) * 0.6 + 0.3) * (1.0 + STORM_SOFT_BODY * soft)
-            g_mid = 0.7 * g_dark
-            g_high = (tilt ** 3) * p.high_band_gain * (1.0 + STORM_HIGH * m) * g_dark
-            if bright_up != 1.0:
-                g_mid *= bright_up ** GUST_BRIGHT_MID
-                g_high *= bright_up ** GUST_BRIGHT_HIGH
-
-            comp["low"] = low * g_low * 4.0 * amp_eff
-            comp["mid"] = mid * g_mid * 1.5 * amp_eff
-            comp["high"] = high * g_high * 1.5 * amp_eff
+            comp["low"] = low * g_low * BAND_GAINS[0] * amp_eff
+            comp["mid"] = mid * g_mid * BAND_GAINS[1] * amp_eff
+            comp["high"] = high * g_high * BAND_GAINS[2] * amp_eff
         else:
             Q = (1.2 + (p.mid_q_max + 1.0) * (amp ** 0.6) * (1.0 + STORM_MIDQ * m)) * q_mod
             b, a = build_biquad_bandpass(f, Q, sr)
@@ -432,11 +499,36 @@ class WindOrgan:
         if p.organ_mode:
             comp["organ"] = self._organ(frames, f, amp, gust_mod, src, p)
 
+        self.freq, self.amp, self.gust, self.drive = f, amp, gust_mod, drive_eff
+        self.layers = {k: math.sqrt(float(np.mean(v * v))) for k, v in comp.items()}
         keys = comp.keys() & p.solo if p.solo else comp.keys()
         mix = np.zeros((frames, 2), dtype=np.float64)
         for k in keys:
             mix = mix + comp[k]
         return np.tanh(mix * drive_eff)
+
+    def _gust(self, frames: int, depth: float, tau: float, layers: int) -> float:
+        """One block of the gust LFO: the slow breath of the wind on the level,
+        around 1. Fractal turbulence: faster, shallower layers an octave apart
+        with 1/f-decaying depth, summed as deviations around 1."""
+        sr = self.sr
+        gust_alpha = 1.0 - math.exp(-(frames / sr) / max(tau, 0.05))
+        self.gust_state, gust_mod = self._lfo_step(self.gust_state, gust_alpha, depth)
+        for li in range(min(int(layers) - 1, len(self.gust_extra_states))):
+            scale = 2.0 ** (li + 1)
+            sub_alpha = 1.0 - math.exp(-(frames / sr) / max(tau / scale, 0.02))
+            self.gust_extra_states[li], sub_mod = self._lfo_step(
+                self.gust_extra_states[li], sub_alpha, depth / scale)
+            gust_mod += sub_mod - 1.0
+        return 1.0 + max(-0.95, min(0.95, gust_mod - 1.0))
+
+    def _q_drift(self, frames: int, p: Params) -> float:
+        """One block of the slow random wobble on the band resonance, around 1."""
+        if p.q_drift_depth <= 0.0:
+            return 1.0
+        q_alpha = 1.0 - math.exp(-(frames / self.sr) / max(p.q_drift_tau_s, 0.05))
+        self.q_drift_state, q_mod = self._lfo_step(self.q_drift_state, q_alpha, p.q_drift_depth)
+        return q_mod
 
     def _gust_sweep(self, frames: int, gust_mod: float, p: Params) -> np.ndarray:
         """The gust for the left and the right side, (2,). A gust reaches one side
@@ -542,11 +634,7 @@ class WindOrgan:
         # organ_threshold, rising over organ_rise_s and fading over organ_fall_s.
         # organ_follow < 1 blends towards a steady drone that ignores the level.
         follow = max(0.0, min(1.0, p.organ_follow))
-        demand = max(0.0, (amp - p.organ_threshold) / max(1e-6, 1.0 - p.organ_threshold))
-        demand = (follow * demand + (1.0 - follow)) * max(0.0, min(1.0, p.organ_gate))
-        swell_tau = p.organ_rise_s if demand > self.organ_swell else p.organ_fall_s
-        swell_alpha = 1.0 - math.exp(-(frames / sr) / max(swell_tau, 0.05))
-        self.organ_swell += (demand - self.organ_swell) * swell_alpha
+        self.organ_swell = swell_step(self.organ_swell, amp, p, frames / sr)
 
         organ_amp_eff = ((follow * amp + 1.0 - follow) * p.organ_level * self.organ_swell
                          * (1.0 + p.organ_wind * gust_dev) * (1.0 + p.trem_depth * trem))
@@ -557,15 +645,11 @@ class WindOrgan:
         f0 = self._root(f, p) * waver_mod * (1.0 + p.trem_pitch * trem) * (1.0 + ORGAN_WIND_PITCH * p.organ_wind * gust_dev)
         f0 = max(20.0, min(sr * 0.45, f0))
 
-        amps = ORGAN_AMPS.copy()
-        amps[6] = ORGAN_AMP7 * max(0.0, min(1.0, p.organ_harm7))
-        # Brightness pulls down the partials above the root; renormalize so the
-        # overall level holds as it moves.
-        amps[ORGAN_MULTS >= 2.0] *= (1.0 - BRIGHT_TAPER) + BRIGHT_TAPER * bright
-        amps /= max(amps.sum(), 1e-9)
+        amps = organ_partials(p, bright)
         # How hard the air pushes into the pipes right now (see SPEAK_LO).
         organic = max(0.0, min(1.0, p.organ_organic))
         pressure = self.organ_swell * (1.0 + p.organ_wind * gust_dev)
+        self.pressure = pressure
         tone = self._pipes(frames, f0, amps, p, pressure, organic, src)
 
         # "Air in the metal tube": noise resonating at the first harmonics, so the
@@ -647,7 +731,7 @@ class WindOrgan:
         if pipe.p_off is None:
             pipe.p_off = self.organic_rng.uniform(-1.0, 1.0) * ORGANIC_PIPE_SPREAD
         pp = pressure + pipe.p_off * organic
-        speak = _smooth01((pp - SPEAK_LO) / SPEAK_W)
+        speak, over, w = pipe_voice(pp, organic)
         # Chiff: when the pressure crosses the speaking point upwards, the pipe
         # starts with a puff of noise. It fires again only after the pressure
         # went back under SPEAK_LO.
@@ -657,12 +741,7 @@ class WindOrgan:
             pipe.chiff, pipe.chiff_armed = 1.0, False
         elif pp < SPEAK_LO:
             pipe.chiff_armed = True
-        over = _smooth01((pp - OVERBLOW_AT) / OVERBLOW_W)
         pipe.pressure, pipe.over = pp, over   # the tube of this pipe blows with them
-        w = np.ones(len(ORGAN_MULTS))
-        w[0] = max(0.0, 1.0 - organic * (1.0 - speak) - organic * OVERBLOW_DROP * over)
-        w[1] = 1.0 + organic * (HESITATE_OCT * (1.0 - speak) + OVERBLOW_OCT * over)
-        w[2] = 1.0 + organic * HESITATE_TWELFTH * (1.0 - speak)
         # The flicker is deeper while the pipe is unstable (hesitating, overblowing).
         depth = min(0.9, organic * ORGANIC_FLICKER * (1.0 + (1.0 - speak) + over))
         alpha = 1.0 - math.exp(-(frames / self.sr) / ORGANIC_FLICKER_TAU)
@@ -725,9 +804,7 @@ class WindOrgan:
                 offs = np.zeros(1)
             keep = ((ORGAN_MULTS * f) < (sr * 0.45)) & (amps > 0.0)
             keep[0] = True  # the fundamental always plays
-            a_now = amps
-            if p.organ_tone_hz > 0.0:
-                a_now = a_now / (1.0 + (ORGAN_MULTS * f / p.organ_tone_hz) ** 2)
+            a_now = soften(amps, f, p.organ_tone_hz)
             # The partial levels move per block (the brightness follows the gusts):
             # ramp each one across the block.
             a_prev = a_now if pipe.amps is None else pipe.amps

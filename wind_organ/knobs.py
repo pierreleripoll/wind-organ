@@ -1,8 +1,8 @@
 """What a GUI needs to know about each knob of Params: its range and its help.
 
 The sections and the help text come from the comments of params.py, so a new
-knob shows up with its comment and no work here. Its range comes from RANGES.
-A knob that is not in RANGES gets a guess from its default (see spec()).
+knob shows up with its comment and no work here. Its range comes from RANGES,
+its plain name from LABELS. The self-test fails until a new knob has both.
 
     .venv/bin/python -m wind_organ.knobs     # self-test
 
@@ -127,6 +127,121 @@ LAYOUT = {
     },
 }
 
+# The name a person reads, and the unit. The field name stays next to it, in
+# grey: it is the key of the preset files.
+LABELS = {
+    "use_3band": ("Three bands", ""),
+    "low_fc": ("Low band center", "Hz"),
+    "low_q": ("Low band resonance", ""),
+    "high_fc": ("High band center", "Hz"),
+    "high_q": ("High band resonance", ""),
+    "high_band_gain": ("High band level", ""),
+    "mid_fc_lo": ("Mid band at low pitch", "Hz"),
+    "mid_fc_hi": ("Mid band at high pitch", "Hz"),
+    "mid_q_max": ("Mid resonance when loud", ""),
+    "use_gust": ("Gusts", ""),
+    "gust_depth": ("Gust depth", ""),
+    "gust_tau_s": ("Gust length", "s"),
+    "gust_layers": ("Gust layers", ""),
+    "eolian_depth": ("Gusts raise the bands", ""),
+    "gust_bright": ("Gusts brighten", ""),
+    "gust_sweep_s": ("Gust travel left/right", "s"),
+    "buffet_depth": ("Flutter depth", ""),
+    "buffet_hz": ("Flutter speed", "Hz"),
+    "q_drift_depth": ("Resonance wobble", ""),
+    "q_drift_tau_s": ("Wobble length", "s"),
+    "storm": ("Storm", ""),
+    "drive": ("Saturation", ""),
+    "stereo_width": ("Stereo width", ""),
+    "whistles": ("Number of whistles", ""),
+    "whistle_level": ("Whistle level", ""),
+    "whistle_q": ("Whistle purity", ""),
+    "whistle_track": ("Pitch follows the wind", ""),
+    "tone_level": ("Bourdon level", ""),
+    "bourdon_q": ("Bourdon purity", ""),
+    "use_fifth": ("Add the fifth", ""),
+    "third_mode": ("Add a third", ""),
+    "wind_chord": ("Wind chord level", ""),
+    "wind_chord_q": ("Wind chord purity", ""),
+    "organ_mode": ("Organ on", ""),
+    "organ_hold": ("Hold one note", ""),
+    "organ_note": ("Held note", ""),
+    "organ_octave": ("Octave when it follows", "oct"),
+    "organ_brightness": ("Brightness", ""),
+    "organ_air": ("Breath in the pipe", ""),
+    "organ_wind": ("Gusts move the organ", ""),
+    "organ_level": ("Organ level", ""),
+    "organ_threshold": ("Wind level to start", ""),
+    "organ_rise_s": ("Rise time", "s"),
+    "organ_fall_s": ("Fall time", "s"),
+    "organ_gate": ("Gate (in / out)", ""),
+    "trem_depth": ("Tremulant on the level", ""),
+    "trem_rate": ("Tremulant speed", "Hz"),
+    "trem_pitch": ("Tremulant on the pitch", ""),
+    "organ_chord": ("Chord (ratios)", ""),
+    "organ_fade_s": ("Chord change time", "s"),
+    "organ_ranks": ("Ranks per pipe", ""),
+    "organ_beat_hz": ("Beat between ranks", "Hz"),
+    "organ_spread": ("Stereo spread", ""),
+    "organ_harm7": ("7th harmonic", ""),
+    "organ_tone_hz": ("Soften partials above", "Hz"),
+    "organ_follow": ("Follows the wind level", ""),
+    "organ_organic": ("Wind finds a pipe", ""),
+    "organ_cavity": ("Cave (bent pipe)", ""),
+    "reverb_mix": ("Reverb level", ""),
+    "reverb_room": ("Room size", ""),
+    "reverb_damping": ("Dark tail", ""),
+    "reverb_bass": ("Bass rings longer", ""),
+    "reverb_ir": ("Real space (IR)", ""),
+    "wind_gain": ("Master gain", ""),
+    "subsonic_hp_hz": ("Speaker high-pass", "Hz"),
+    "solo": ("Solo", ""),
+}
+
+# What each group of LAYOUT does, in a few words. The GUI shows it on top of
+# the group, next to its chart.
+SECTION_HELP = {
+    "Bands": "The wind is pink noise through three bandpass filters. Low is the body, "
+             "mid follows the pitch (between its two centers), high is the hiss that "
+             "comes in at high pitch. The chart is the shape of the wind at the pitch "
+             "and level of the pad.",
+    "Character": "How the level changes the wind, not only its loudness. With storm, a "
+                 "loud wind gets bigger and faster gusts, more hiss and more saturation, "
+                 "and a soft wind gets muffled.",
+    "Gusts": "A slow random swell on the level. The chart is 30 s of gusts with these "
+             "knobs. It uses the same random draws each time, so you see what a knob "
+             "changes.",
+    "Flutter": "Fast moves on top of the gusts: the flapping of real wind on the level, "
+               "and a slow wobble of the band resonance.",
+    "Edge whistles": "The wind on wires and edges. Each whistle has its own pitch and "
+                     "sings only above its own wind speed. The line is thicker where "
+                     "it is louder.",
+    "Bourdon": "Narrow filters on the same noise, at the pitch of the wind: a pitched "
+               "whistle, like air across a bottle. More purity = a thinner peak = more "
+               "pitched.",
+    "Wind chord": "The wind noise rings at the notes of the chord (Pipes tab), over the "
+                  "organ root. It follows the wind and the gusts, also with the organ off.",
+    "Organ": "A pipe drone that the wind blows through. The chart shows the partials of "
+             "each pipe. Brightness, the 7th harmonic and 'soften above' change them.",
+    "Swell": "The organ is a slow color. It builds while the wind stays above the start "
+             "level, and fades when the wind drops. The chart plays a wind that rises, "
+             "holds and falls.",
+    "Tremulant": "A regular wave on the organ level and pitch, like the tremulant stop "
+                 "of an organ.",
+    "Chord": "Each ratio is one pipe over the root (the held note). The chart shows the "
+             "pipes as notes, with the cents away from the piano note.",
+    "Ranks": "Copies of each pipe, a fraction of a Hz apart. They beat slowly against "
+             "each other, like real pipes in a room.",
+    "Wind finds a pipe": "From a clean synth organ (0) to wind that finds a pipe by "
+                         "accident (1). The air pressure decides how a pipe speaks: it "
+                         "breathes, then speaks, then overblows to the octave in strong "
+                         "gusts.",
+    "Reverb": "The room after the sound. Room size makes the tail longer, dark tail "
+              "makes the highs die sooner, bass makes the lows ring longer.",
+    "Output": "The master gain, and a high-pass that keeps from the speakers the "
+              "sub-bass you can't hear.",
+}
+
 # The layers that Params.solo knows.
 SOLO_LAYERS = ("low", "mid", "high", "bourdon", "chord", "whistle", "organ")
 
@@ -140,6 +255,8 @@ class Knob:
     default: object
     section: str
     help: str = ""
+    label: str = ""      # the name a person reads (LABELS)
+    unit: str = ""
     lo: float = 0.0
     hi: float = 1.0
     step: float = 0.01
@@ -252,7 +369,8 @@ def spec() -> list[Knob]:
     for f in fields(Params):
         default = Params().__getattribute__(f.name)
         section = sections.get(f.name, "other")
-        k = Knob(f.name, "float", default, section, helps.get(f.name, ""))
+        label, unit = LABELS.get(f.name, (f.name, ""))
+        k = Knob(f.name, "float", default, section, helps.get(f.name, ""), label, unit)
         if f.name == "solo":
             k.kind = "solo"
         elif f.name in CHOICES:
@@ -300,6 +418,10 @@ def _self_test() -> None:
             assert abs(v - k.default) <= tol + 1e-9, (k.name, k.default, v)
     missing = [n for n, k in by_name.items() if k.kind in ("int", "float") and n not in RANGES]
     assert not missing, f"no range in RANGES for {missing}"
+    no_label = [n for n in names if n not in LABELS]
+    assert not no_label, f"no label in LABELS for {no_label}"
+    groups = [g for gs in LAYOUT.values() for g in gs]
+    assert sorted(groups) == sorted(SECTION_HELP), "one SECTION_HELP per group of LAYOUT"
     tabs = layout(knobs)
     assert "other" not in tabs, f"not in LAYOUT: {[k.name for g in tabs['other'].values() for k in g]}"
     shown = [k.name for g in tabs.values() for ks in g.values() for k in ks]
