@@ -25,7 +25,8 @@ from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QKeySequence, QPainter, QPainterPath, QPalette, QPen, QShortcut
+from PySide6.QtGui import (QAction, QColor, QImage, QKeySequence, QPainter, QPainterPath, QPalette, QPen,
+                           QShortcut)
 from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QComboBox,
                                QDoubleSpinBox, QFileDialog, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
                                QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QProxyStyle,
@@ -36,7 +37,7 @@ from .chords import CHORDS, ChordPlayer, parse_chord
 from .cli import BLOCK, LEVEL_CURVE, Player
 from .convolver import IR_DIR, find_ir
 from .engine import SR, WindOrgan, pitch_to_freq
-from .explain import CHARTS, FAINT, INK, LAYER_COLOR, Figure, Live
+from .explain import CHARTS, FAINT, INK, LAYER_COLOR, RED as RED_SLOT, Figure, Live, guides
 from .knobs import CHOICES, SECTION_HELP, SOLO_LAYERS, Knob, layout, note_name, spec
 from .params import Params
 
@@ -342,8 +343,13 @@ class Bar(QWidget):
 
 
 class Spectrum(QWidget):
-    """The spectrum of the output, on a log frequency axis. Hover to read a
-    frequency and its note (to tune a pipe or a band)."""
+    """The output, on a log frequency axis. Two views: the spectrum now, or the
+    spectrum over time (the last minute, new on the right: you see the gusts,
+    the swell, the tremulant). Hover to read a frequency and its note.
+
+    guides: frequencies to mark (the band centers, the pipes), from the window.
+    hold(): keep the average spectrum now as a reference, to compare a change."""
+    AVG = 0.05   # weight of a new frame in the average (25 frames/s: about 1 s)
 
     def __init__(self):
         super().__init__()
@@ -352,8 +358,14 @@ class Spectrum(QWidget):
         self.win = np.hanning(FFT_N).astype(np.float32)
         self.gain = 2.0 / float(self.win.sum())  # a full-scale sine reads 0 dB
         self.bins = np.fft.rfftfreq(FFT_N, 1.0 / SR)
-        self.db: np.ndarray | None = None
-        self.hover: float | None = None
+        self.db: np.ndarray | None = None     # per pixel, fast up, slow down
+        self.avg: np.ndarray | None = None    # per pixel, power, about 1 s
+        self.hist: np.ndarray | None = None   # time view: (height, width) of 0..255
+        self.ref: tuple | None = None         # held: (freqs, dB)
+        self.time_view = False
+        self.guides: list = []
+        self.hover: QPointF | None = None
+        self.lut: tuple | None = None         # (dark, color table)
 
     def _x_to_f(self, x: np.ndarray | float, w: int):
         return SPEC_LO * (SPEC_HI / SPEC_LO) ** (np.asarray(x) / max(1, w - 1))
@@ -361,28 +373,62 @@ class Spectrum(QWidget):
     def _f_to_x(self, f: float, w: int) -> float:
         return math.log(f / SPEC_LO) / math.log(SPEC_HI / SPEC_LO) * (w - 1)
 
+    def _sample(self, db: np.ndarray, f: np.ndarray) -> np.ndarray:
+        """dB at the frequencies f (rising). Where one pixel holds many bins (the
+        highs), their max, not one of them."""
+        idx = np.minimum(np.searchsorted(self.bins, f), len(db) - 1)
+        many = np.diff(idx, append=idx[-1]) > 1
+        return np.where(many, np.maximum.reduceat(db, idx), np.interp(f, self.bins, db))
+
     def feed(self, ring: np.ndarray) -> None:
-        w = max(2, self.width())
+        w, h = max(2, self.width()), max(2, self.height())
         mag = np.abs(np.fft.rfft(ring.mean(axis=1) * self.win)) * self.gain
         db = 20.0 * np.log10(mag + 1e-9)
-        f = self._x_to_f(np.arange(w), w)
-        idx = np.minimum(np.searchsorted(self.bins, f), len(db) - 1)
-        # Where a pixel holds many bins (the highs), show their max, not one of them.
-        many = np.diff(idx, append=idx[-1]) > 1
-        col = np.where(many, np.maximum.reduceat(db, idx), np.interp(f, self.bins, db))
+        col = self._sample(db, self._x_to_f(np.arange(w), w))
         if self.db is None or len(self.db) != w:
-            self.db = col
+            self.db, self.avg = col, 10.0 ** (col / 10.0)
         else:  # fast up, slow down: easier to read
             self.db = np.where(col > self.db, col, self.db + (col - self.db) * 0.25)
+            self.avg = self.avg + (10.0 ** (col / 10.0) - self.avg) * self.AVG
+        rows = self._sample(db, self._x_to_f(np.arange(h), h))[::-1]   # top = high
+        t = np.clip((rows - DB_LO) / (DB_HI - DB_LO) * 255.0, 0, 255).astype(np.uint8)
+        if self.hist is None or self.hist.shape != (h, w):
+            self.hist = np.zeros((h, w), np.uint8)
+        self.hist = np.roll(self.hist, -1, axis=1)
+        self.hist[:, -1] = t
         self.update()
 
+    def hold(self) -> None:
+        if self.avg is not None:
+            w = len(self.avg)
+            self.ref = (self._x_to_f(np.arange(w), w), 10.0 * np.log10(self.avg + 1e-18))
+            self.update()
+
     def mouseMoveEvent(self, e):
-        self.hover = e.position().x()
+        self.hover = e.position()
         self.update()
 
     def leaveEvent(self, _):
         self.hover = None
         self.update()
+
+    def _colors(self) -> list:
+        """The color table of the time view: one blue, from the background
+        (quiet) to strong (loud)."""
+        dark = _dark(self)
+        if self.lut is None or self.lut[0] != dark:
+            base = _color(self, QPalette.ColorRole.Base)
+            stops = [base, QColor("#1757ac"), QColor("#cce3fd")] if dark else \
+                [base, QColor("#84b9f3"), QColor("#0e3d7e")]
+            table = []
+            for i in range(256):
+                t = i / 255.0
+                a, b, u = (stops[0], stops[1], t * 2) if t < 0.5 else (stops[1], stops[2], t * 2 - 1)
+                table.append(QColor(int(a.red() + (b.red() - a.red()) * u),
+                                    int(a.green() + (b.green() - a.green()) * u),
+                                    int(a.blue() + (b.blue() - a.blue()) * u)).rgb())
+            self.lut = (dark, table)
+        return self.lut[1]
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -391,7 +437,13 @@ class Spectrum(QWidget):
         p.fillRect(self.rect(), _color(self, QPalette.ColorRole.Base))
         grid = _color(self, QPalette.ColorRole.Mid)
         faint = _color(self, QPalette.ColorRole.PlaceholderText)
+        text = _color(self, QPalette.ColorRole.Text)
+        if self.time_view:
+            self._paint_time(p, w, h, grid, faint, text)
+        else:
+            self._paint_spectrum(p, w, h, grid, faint, text)
 
+    def _paint_spectrum(self, p, w, h, grid, faint, text) -> None:
         def y_of(db):
             return (DB_HI - db) / (DB_HI - DB_LO) * h
 
@@ -416,19 +468,99 @@ class Spectrum(QWidget):
             path.closeSubpath()
             c = _color(self, QPalette.ColorRole.Highlight)
             fill = QColor(c)
-            fill.setAlpha(70)
-            p.setPen(QPen(c, 1.2))
+            fill.setAlpha(45 if self.ref else 70)
+            p.setPen(QPen(c, 1.0 if self.ref else 1.2))
             p.setBrush(fill)
             p.drawPath(path)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            if self.ref is not None:
+                f = self._x_to_f(np.arange(w), w)
+                for dbs, pen in ((np.interp(f, *self.ref), QPen(_ink(self, RED_SLOT), 1.6, Qt.PenStyle.DashLine)),
+                                 (10.0 * np.log10(self.avg + 1e-18), QPen(text, 1.6))):
+                    ys = np.clip(y_of(dbs), 0, h)
+                    line = QPainterPath(QPointF(0, float(ys[0])))
+                    for x, y in enumerate(ys[1:], 1):
+                        line.lineTo(x, float(y))
+                    p.setPen(pen)
+                    p.drawPath(line)
+                A = Qt.AlignmentFlag
+                p.setPen(text)
+                p.drawText(QRectF(0, 2, w - 8, 16), A.AlignRight | A.AlignTop,
+                           "solid: now (1 s average)    dashed: held")
+        self._guides(p, w, h, text, vertical=True)
         if self.hover is not None:
-            f = float(self._x_to_f(self.hover, w))
-            midi = 69.0 + 12.0 * math.log2(f / 440.0)
-            cents = int(round((midi - round(midi)) * 100))
-            p.setPen(QPen(_color(self, QPalette.ColorRole.Text), 1))
-            p.drawLine(QPointF(self.hover, 0), QPointF(self.hover, h))
-            text = f"{f:.0f} Hz  {note_name(midi)} {cents:+d} c"
-            x = self.hover + 6 if self.hover < w - 140 else self.hover - 134
-            p.drawText(QPointF(x, 16), text)
+            x = self.hover.x()
+            f = float(self._x_to_f(x, w))
+            p.setPen(QPen(text, 1))
+            p.drawLine(QPointF(x, 0), QPointF(x, h))
+            label = f"{f:.0f} Hz  {self._note(f)}"
+            p.drawText(QPointF(x + 6 if x < w - 160 else x - 154, h - 20), label)
+
+    def _paint_time(self, p, w, h, grid, faint, text) -> None:
+        if self.hist is not None and self.hist.shape == (h, w):
+            img = QImage(self.hist.data, w, h, w, QImage.Format.Format_Indexed8)
+            img.setColorTable(self._colors())
+            p.drawImage(0, 0, img)
+
+        def y_of(f):
+            return (h - 1) - math.log(f / SPEC_LO) / math.log(SPEC_HI / SPEC_LO) * (h - 1)
+
+        per_s = 1000.0 / TICK_MS
+        for sec in range(10, int(w / per_s) + 1, 10):
+            x = w - 1 - sec * per_s
+            p.setPen(QPen(grid, 1, Qt.PenStyle.DotLine))
+            p.drawLine(QPointF(x, 0), QPointF(x, h))
+            p.setPen(faint)
+            p.drawText(QPointF(x + 3, h - 4), f"-{sec} s")
+        for f in (50, 100, 200, 500, 1000, 2000, 5000, 10000):
+            y = y_of(f)
+            p.setPen(QPen(grid, 1, Qt.PenStyle.DotLine))
+            p.drawLine(QPointF(0, y), QPointF(w, y))
+            p.setPen(faint)
+            p.drawText(QPointF(3, y - 2), f"{f // 1000}k" if f >= 1000 else str(f))
+        self._guides(p, w, h, text, vertical=False)
+        if self.hover is not None:
+            y = self.hover.y()
+            f = SPEC_LO * (SPEC_HI / SPEC_LO) ** ((h - 1 - y) / max(1, h - 1))
+            ago = (w - 1 - self.hover.x()) / per_s
+            p.setPen(QPen(text, 1))
+            p.drawLine(QPointF(0, y), QPointF(w, y))
+            label = f"{f:.0f} Hz  {self._note(f)}   {ago:.1f} s ago"
+            x = self.hover.x()
+            p.drawText(QPointF(x + 8 if x < w - 220 else x - 214, y - 4), label)
+
+    def _guides(self, p, w, h, text, vertical: bool) -> None:
+        """The band centers and the pipes, in the color of their layer."""
+        fm = p.fontMetrics()
+        placed: list[tuple[int, float, float]] = []
+        for f, label, slot in sorted(self.guides):
+            if not SPEC_LO < f < SPEC_HI:
+                continue
+            c = _ink(self, slot)
+            p.setPen(QPen(c, 1.5, Qt.PenStyle.DashLine))
+            if vertical:
+                x = self._f_to_x(f, w)
+                p.drawLine(QPointF(x, 0), QPointF(x, h))
+                tw = fm.horizontalAdvance(label)
+                tx = x + 3 if x + 3 + tw < w else x - 3 - tw
+                row = 0
+                while any(r == row and tx < b + 4 and tx + tw > a - 4 for r, a, b in placed):
+                    row += 1
+                placed.append((row, tx, tx + tw))
+                p.setPen(text)
+                p.drawText(QPointF(tx, 14 + row * fm.height()), label)
+            else:
+                y = (h - 1) - math.log(f / SPEC_LO) / math.log(SPEC_HI / SPEC_LO) * (h - 1)
+                p.drawLine(QPointF(w - 40, y), QPointF(w, y))
+                if all(abs(y - b) >= fm.height() for _, _, b in placed):  # no label on a label
+                    placed.append((0, 0.0, y))
+                    p.setPen(text)
+                    p.drawText(QPointF(w - 44 - fm.horizontalAdvance(label), y + 4), label)
+
+    @staticmethod
+    def _note(f: float) -> str:
+        midi = 69.0 + 12.0 * math.log2(f / 440.0)
+        return f"{note_name(midi)} {int(round((midi - round(midi)) * 100)):+d} c"
 
 
 class Plot(QWidget):
@@ -1077,16 +1209,67 @@ class Window(QMainWindow):
         side.addWidget(right)
         side.setStretchFactor(1, 1)
         side.setSizes([340, 1100])
-        self.spectrum = Spectrum()
         main = QSplitter(Qt.Orientation.Vertical)
         main.addWidget(side)
-        main.addWidget(self.spectrum)
+        main.addWidget(self._spectrum_panel())
         main.setStretchFactor(0, 1)
         main.setSizes([760, 180])
         self.setCentralWidget(main)
 
         self.load_label = QLabel()
         self.statusBar().addPermanentWidget(self.load_label)
+
+    def _spectrum_panel(self) -> QWidget:
+        self.spectrum = Spectrum()
+        box = QWidget()
+        v = QVBoxLayout(box)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(2)
+        bar = QHBoxLayout()
+        bar.setContentsMargins(4, 0, 4, 0)
+        views = QButtonGroup(box)
+        for i, (text, tip) in enumerate((
+                ("Spectrum", "The spectrum now. Hover to read a frequency and its note."),
+                ("Over time", "The spectrum of the last minute, new on the right. The gusts, the "
+                              "organ swell and the tremulant show as moves in time."))):
+            b = QToolButton()
+            b.setText(text)
+            b.setCheckable(True)
+            b.setChecked(i == 0)
+            b.setToolTip(tip)
+            views.addButton(b, i)
+            bar.addWidget(b)
+        views.idClicked.connect(lambda i: (setattr(self.spectrum, "time_view", i == 1),
+                                           self.spectrum.update()))
+        self.guides_check = QCheckBox("bands and pipes")
+        self.guides_check.setChecked(True)
+        self.guides_check.setToolTip("Mark the band centers, the bourdon and the organ pipes, in the "
+                                     "color of their layer.")
+        bar.addWidget(self.guides_check)
+        self.hold_btn = QToolButton()
+        self.hold_btn.setText("Hold")
+        self.hold_btn.setCheckable(True)
+        self.hold_btn.setToolTip("Keep the average spectrum now as a dashed line. Then change a "
+                                 "knob, or switch A/B, and compare. Click again to drop it.")
+        self.hold_btn.toggled.connect(self._hold)
+        bar.addWidget(self.hold_btn)
+        self.hold_label = QLabel()
+        _faint(self.hold_label)
+        bar.addWidget(self.hold_label)
+        bar.addStretch(1)
+        v.addLayout(bar)
+        v.addWidget(self.spectrum, 1)
+        return box
+
+    def _hold(self, on: bool) -> None:
+        if on:
+            self.spectrum.hold()
+            name = self.slot.path.stem if self.slot.path else "defaults"
+            self.hold_label.setText(f"held at {datetime.now():%H:%M:%S}, slot {self.cur} ({name})")
+        else:
+            self.spectrum.ref = None
+            self.hold_label.setText("")
+            self.spectrum.update()
 
     def _toolbar(self) -> None:
         tb = self.addToolBar("main")
@@ -1326,14 +1509,14 @@ class Window(QMainWindow):
                 self.show_help(name)
         return super().eventFilter(obj, ev)
 
-    def _charts(self, force: bool = False) -> None:
+    def _charts(self, force: bool = False, lv: Live | None = None) -> None:
         """Redraw the charts that are on the screen (force: all those of the tab)."""
         plots = [(pl, fn) for pl, fn in self.charts
                  if pl.isVisible() and (force or not pl.visibleRegion().isEmpty())]
         if not plots:
             return
         p = copy.copy(self.slot.params)
-        lv = Live.of(self.player.synth)
+        lv = lv or Live.of(self.player.synth)
         for plot, fn in plots:
             try:
                 plot.set_figure(fn(p, lv))
@@ -1550,10 +1733,13 @@ class Window(QMainWindow):
         peak, au.peak = au.peak, np.zeros(2)
         self.meters.feed(peak, swell)
         self._layers()
+        lv = Live.of(pl.synth)
         if self.spectrum.isVisible():
+            self.spectrum.guides = guides(copy.copy(self.slot.params), lv) \
+                if self.guides_check.isChecked() else []
             self.spectrum.feed(au.ring)
         self.sync()
-        self._charts()
+        self._charts(lv=lv)
         mode = 0 if not chord_auto or chords is None else 1 + ("piece", "wander").index(chords.mode)
         if self.chord_mode.currentIndex() != mode:
             with quiet(self.chord_mode):
@@ -1694,6 +1880,21 @@ def _self_test(out_dir: str) -> None:
         assert shown and all(pl.fig is not None and not pl.error for pl in shown), \
             [pl.error for pl in shown]
         win.tabs.currentWidget().widget().grab().save(str(out / f"page-{i}-{name}.png"))
+    # Hold keeps a reference curve; the time view fills with columns.
+    win.hold_btn.setChecked(True)
+    assert win.spectrum.ref is not None and win.hold_label.text()
+    win.rows["high_band_gain"].set(1.2)
+    for _ in range(40):
+        run_blocks(2)
+    win.grab().save(str(out / "spectrum-hold.png"))
+    win.hold_btn.setChecked(False)
+    assert win.spectrum.ref is None
+    win.spectrum.time_view = True
+    for _ in range(60):
+        run_blocks(2)
+    assert win.spectrum.hist is not None and win.spectrum.hist[:, -60:].max() > 0
+    win.grab().save(str(out / "spectrum-time.png"))
+    win.spectrum.time_view = False
     win.slots["A"].ref = copy.copy(win.slots["A"].params)  # no question on close
     win.slots["B"].ref = copy.copy(win.slots["B"].params)
     win.close()
