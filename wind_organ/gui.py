@@ -36,7 +36,7 @@ from .chords import CHORDS, ChordPlayer, parse_chord
 from .cli import BLOCK, LEVEL_CURVE, Player
 from .convolver import IR_DIR, find_ir
 from .engine import SR, WindOrgan, pitch_to_freq
-from .explain import CHARTS, FAINT, INK, Figure, Live
+from .explain import CHARTS, FAINT, INK, LAYER_COLOR, Figure, Live
 from .knobs import CHOICES, SECTION_HELP, SOLO_LAYERS, Knob, layout, note_name, spec
 from .params import Params
 
@@ -311,6 +311,34 @@ class Meters(QWidget):
             p.drawText(QRectF(0, y, lab - 6, rh), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                        name)
             p.drawText(QRectF(w - val + 4, y, val - 4, rh), Qt.AlignmentFlag.AlignVCenter, text)
+
+
+class Bar(QWidget):
+    """The level of one layer (dB), in the color of the layer. Faint when solo
+    leaves the layer out (it plays in the engine, you don't hear it)."""
+
+    def __init__(self, slot: int):
+        super().__init__()
+        self.slot = slot
+        self.setMinimumSize(60, 12)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.db = METER_DB
+        self.muted = False
+
+    def set(self, db: float, muted: bool) -> None:
+        if (round(db, 1), muted) != (round(self.db, 1), self.muted):
+            self.db, self.muted = db, muted
+            self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        r = QRectF(0, 2, self.width(), self.height() - 4)
+        p.fillRect(r, _color(self, QPalette.ColorRole.Base))
+        c = _ink(self, self.slot)
+        if self.muted:
+            c.setAlpha(60)
+        t = min(1.0, max(0.0, (self.db - METER_DB) / -METER_DB))
+        p.fillRect(QRectF(r.x(), r.y(), r.width() * t, r.height()), c)
 
 
 class Spectrum(QWidget):
@@ -1168,14 +1196,28 @@ class Window(QMainWindow):
         grid.addWidget(self.chord_label, 1, 0, 1, 3)
         v.addWidget(g)
 
-        g = QGroupBox("Solo (none = all)")
+        g = QGroupBox("Layers (tick to solo)")
         grid = QGridLayout(g)
+        grid.setVerticalSpacing(2)
         self.solo_checks: dict[str, QCheckBox] = {}
+        self.layer_bars: dict[str, Bar] = {}
+        self.layer_labels: dict[str, QLabel] = {}
         for i, layer in enumerate(SOLO_LAYERS):
             c = QCheckBox(layer)
+            c.setToolTip("Solo: play only the ticked layers. Nothing ticked = all of them.")
             c.toggled.connect(self._solo)
             self.solo_checks[layer] = c
-            grid.addWidget(c, i // 4, i % 4)
+            bar = Bar(LAYER_COLOR[layer])
+            bar.setToolTip(f"How loud the {layer} layer is now, before the saturation and the "
+                           "reverb. Faint: solo leaves it out.")
+            self.layer_bars[layer] = bar
+            lab = QLabel("off")
+            lab.setFixedWidth(64)
+            self.layer_labels[layer] = lab
+            grid.addWidget(c, i, 0)
+            grid.addWidget(bar, i, 1)
+            grid.addWidget(lab, i, 2)
+        grid.setColumnStretch(1, 1)
         v.addWidget(g)
 
         g = QGroupBox("Output")
@@ -1235,6 +1277,24 @@ class Window(QMainWindow):
             c = int(round((m - round(m)) * 100))
             names.append(note_name(m) + (f" {c:+d}c" if c else ""))
         return "pipes: " + "   ".join(names)
+
+    def _layers(self) -> None:
+        """The level of each layer: its RMS in the engine, times the drive (about
+        what reaches the output for a soft sound)."""
+        synth = self.player.synth
+        levels, drive, solo = dict(synth.layers), synth.drive, self.slot.params.solo
+        for layer, bar in self.layer_bars.items():
+            rms = levels.get(layer)
+            if rms is None:  # the engine skips it: off, or whistles under their wind speed
+                db = METER_DB
+                text = "silent" if layer == "whistle" and self.slot.params.whistles > 0 else "off"
+            else:
+                db = max(METER_DB, 20.0 * math.log10(max(rms * drive, 1e-9)))
+                db = max(db, bar.db - 1.5)   # fast up, slow down
+                text = f"{db:5.1f} dB" if db > METER_DB else "silent"
+            bar.set(db, bool(solo) and layer not in solo)
+            if self.layer_labels[layer].text() != text:
+                self.layer_labels[layer].setText(text)
 
     def show_help(self, name: str) -> None:
         """The help of a knob, under the tabs: what it does, its range, its values."""
@@ -1489,6 +1549,7 @@ class Window(QMainWindow):
                 self.auto_check.setChecked(auto)
         peak, au.peak = au.peak, np.zeros(2)
         self.meters.feed(peak, swell)
+        self._layers()
         if self.spectrum.isVisible():
             self.spectrum.feed(au.ring)
         self.sync()
@@ -1613,6 +1674,12 @@ def _self_test(out_dir: str) -> None:
     assert audio.mute > 0
     run_blocks(int(ERROR_MUTE_S * SR / BLOCK) + 5)
     assert audio.mute == 0 and np.abs(audio.ring).max() > 0
+    # The layer meters follow the engine, and solo makes the others faint.
+    win.solo_checks["low"].setChecked(True)
+    run_blocks(5)
+    assert win.layer_bars["low"].db > METER_DB and not win.layer_bars["low"].muted
+    assert win.layer_bars["mid"].muted
+    win.solo_checks["low"].setChecked(False)
     # Screenshots, with some sound in the spectrum.
     player.autoplay = False
     player.pitch, player.level = 0.6, 0.8
